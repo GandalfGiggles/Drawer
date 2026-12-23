@@ -140,6 +140,7 @@ pub enum Action {
     Place,
     /// Asks how big the drawing should become.
     Resize,
+    About,
     Answer(Answer),
 }
 
@@ -229,6 +230,8 @@ pub struct Studio {
     /// The button that holds it.
     button: Button,
     path: Option<PathBuf>,
+    /// Where the settings and the brushes are, for the user to read.
+    folder: String,
     /// The name of the picture that this drawing began with.
     called: Option<String>,
     /// The last export: where to, and with paper.
@@ -268,6 +271,12 @@ impl Studio {
             kept: Vec::new(),
             button: Button::Left,
             path: None,
+            folder: options
+                .recovery
+                .as_ref()
+                .and_then(|folder| folder.parent())
+                .map(|folder| folder.display().to_string())
+                .unwrap_or_default(),
             called: None,
             exported: None,
             paper: true,
@@ -738,6 +747,10 @@ impl Studio {
                     lock(&shared.status).question.get_or_insert(Question::Resize(size));
                     shared.refresh_panels();
                 });
+            }
+            Action::About => {
+                let folder = self.folder.clone();
+                self.ask(Some(Question::About { folder }));
             }
             Action::Answer(answer) => self.answer(answer),
         }

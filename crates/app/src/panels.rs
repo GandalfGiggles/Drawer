@@ -1,9 +1,14 @@
 //! The panels around the canvas.
 
+use std::sync::LazyLock;
+
 use brush::Kind;
 use canvas::Adjust;
 use egui::containers::menu::{MenuButton, MenuConfig};
-use egui::{Button, ComboBox, DragValue, Key, Modal, PopupCloseBehavior, Slider, Ui};
+use egui::{
+    Button, ComboBox, DragValue, Key, Label, Modal, PopupCloseBehavior, RichText, ScrollArea,
+    Slider, TextStyle, Ui,
+};
 use render::{FrameRate, FrameStats};
 
 use crate::cropping::Frame;
@@ -72,7 +77,7 @@ pub fn show(
         ui.horizontal_wrapped(|ui| about_tool(ui, settings, actions, facts));
     });
     egui::Panel::bottom("status").show(ui, |ui| {
-        ui.horizontal(|ui| status(ui, settings, facts));
+        ui.horizontal(|ui| status(ui, settings, actions, facts));
     });
     if settings.layers {
         egui::Panel::right("layers").resizable(false).show(ui, |ui| {
@@ -361,7 +366,7 @@ fn percent(zoom: f64) -> String {
     if percent < 10.0 { format!("{percent:.1}%") } else { format!("{percent:.0}%") }
 }
 
-fn status(ui: &mut Ui, settings: &mut Settings, facts: &Facts) {
+fn status(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
     // Always as wide, so nothing beside it jumps.
     ui.monospace(meter_text(facts.status.stats)).on_hover_text(format!(
         "work: making the picture. brush: drawing the line, at the same time.\n\
@@ -375,6 +380,9 @@ fn status(ui: &mut Ui, settings: &mut Settings, facts: &Facts) {
         .on_hover_text("Off: Drawer rests when nothing changes, and the computer stays cool.");
     ui.separator();
     ui.label(format!("{} \u{d7} {}", facts.size[0], facts.size[1]));
+    if ui.button("About").on_hover_text("Version, folder and licences").clicked() {
+        actions.push(Action::About);
+    }
     if let Some(note) = &facts.status.note {
         let left = note.until.saturating_duration_since(std::time::Instant::now());
         if !left.is_zero() {
@@ -425,7 +433,9 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
     let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
     let mut answer = None;
     Modal::new(egui::Id::unique("question")).show(ui, |ui| {
-        ui.set_width(330.0);
+        let most = ui.ctx().content_rect().width() - 40.0;
+        let about = matches!(question, Question::About { .. });
+        ui.set_width(if about { most.min(720.0) } else { 330.0 });
         let mut buttons = |ui: &mut Ui, buttons: &[(&str, Answer)]| {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -511,6 +521,15 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 ];
                 buttons(ui, &all);
             }
+            Question::About { folder } => {
+                ui.heading(concat!("Drawer ", env!("CARGO_PKG_VERSION")));
+                if !folder.is_empty() {
+                    ui.label(format!("Your settings and brushes are in {folder}"));
+                }
+                ui.add_space(8.0);
+                licences(ui);
+                buttons(ui, &[("Close", Answer::Cancel)]);
+            }
             Question::Problem(text) => {
                 ui.heading("That did not work");
                 ui.label(text);
@@ -529,6 +548,22 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
         });
     }
     actions.extend(answer.map(Action::Answer));
+}
+
+/// Whoever gave their work to Drawer wants this to be in every copy of it.
+fn licences(ui: &mut Ui) {
+    // Made by `scripts/licences.ps1`.
+    static LINES: LazyLock<Vec<&str>> =
+        LazyLock::new(|| include_str!("../licences.txt").lines().collect());
+    let height = ui.text_style_height(&TextStyle::Monospace);
+    let most = (ui.ctx().content_rect().height() - 220.0).clamp(80.0, 420.0);
+    // Only the lines that can be seen are laid out.
+    let area = ScrollArea::both().auto_shrink(false).max_height(most);
+    area.show_rows(ui, height, LINES.len(), |ui, rows| {
+        for line in &LINES[rows] {
+            ui.add(Label::new(RichText::new(*line).monospace()).extend());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -649,7 +684,7 @@ mod tests {
     #[test]
     fn every_button_does_its_job() {
         let mut bar = Bar::new();
-        for text in ["New", "Open", "Save", "Export", "Undo", "Redo", "Fit", "100%"] {
+        for text in ["New", "Open", "Save", "Export", "Undo", "Redo", "Fit", "100%", "About"] {
             bar.click(text);
         }
         // Redo is off, because there is nothing to repeat.
@@ -661,8 +696,26 @@ mod tests {
             Action::Undo,
             Action::Fit,
             Action::FullSize,
+            Action::About,
         ];
         assert_eq!(bar.actions, wanted);
+    }
+
+    #[test]
+    fn the_licences_can_be_read() {
+        let mut bar = Bar::new();
+        bar.question = Some(Question::About { folder: "D:/Drawer data".to_owned() });
+        let texts = bar.rest();
+        let has = |part: &str| texts.iter().any(|(text, _)| text.contains(part));
+        assert!(has("D:/Drawer data") && has("work of many others") && has("Close"));
+        // Far fewer than there are, or the panels would get slow.
+        assert!(texts.len() < 150, "{}", texts.len());
+        let all = include_str!("../licences.txt");
+        for part in ["egui 0.", "winit 0.", "Font: Ubuntu Light", "The Rust Standard Library"] {
+            assert!(all.contains(part), "{part}");
+        }
+        bar.click("Close");
+        assert_eq!(bar.actions, [Action::Answer(Answer::Cancel)]);
     }
 
     #[test]

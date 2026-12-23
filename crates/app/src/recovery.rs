@@ -30,19 +30,6 @@ pub struct Orphan {
     pub age: Duration,
 }
 
-/// Where these files are on each system.
-pub fn usual_folder() -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        home().map(|home| home.join("Library/Application Support"))
-    } else {
-        home().map(|home| home.join(".local/share"))
-    };
-    Some(base?.join("Drawer").join("recovery"))
-}
-
 fn open_lock(path: &Path, new: bool) -> std::io::Result<File> {
     OpenOptions::new().read(true).write(true).create_new(new).open(path)
 }

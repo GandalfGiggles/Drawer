@@ -6,7 +6,7 @@ use std::rc::Rc;
 use input::Pen;
 use winit::error::EventLoopError;
 use winit::event_loop::{EventLoop, EventLoopBuilder};
-use winit::window::Window;
+use winit::window::{Window, WindowAttributes};
 
 /// What drawing tablets say, as soon as it arrives from the system.
 #[derive(Clone, Default)]
@@ -51,6 +51,22 @@ impl Tablet {
 fn finer(place: [f64; 2], fine: [f64; 2]) -> [f64; 2] {
     let near = (0..2).all(|i| (place[i] - fine[i]).abs() <= 1.0);
     if near { fine } else { place }
+}
+
+/// The icon in the title of the window and in the taskbar, which `build.rs` put into the program.
+#[cfg(windows)]
+pub fn with_icon(window: WindowAttributes) -> WindowAttributes {
+    use winit::dpi::PhysicalSize;
+    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+    use winit::window::Icon;
+    // As big as on a screen that shows everything twice as big. Windows makes them smaller.
+    let icon = |side| Icon::from_resource(1, Some(PhysicalSize::new(side, side))).ok();
+    window.with_window_icon(icon(32)).with_taskbar_icon(icon(64))
+}
+
+#[cfg(not(windows))]
+pub fn with_icon(window: WindowAttributes) -> WindowAttributes {
+    window
 }
 
 pub fn event_loop<T: 'static>() -> Result<(EventLoop<T>, Tablet), EventLoopError> {

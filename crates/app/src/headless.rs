@@ -892,6 +892,9 @@ mod tests {
         act(&mut drawer, Action::PutDown);
         act(&mut drawer, Action::Resize);
         look(&mut drawer, "stage-6-resize.png");
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        act(&mut drawer, Action::About);
+        look(&mut drawer, "stage-7-about.png");
         drawer.crew.stop();
     }
 

@@ -32,7 +32,7 @@ type Problem = Box<dyn Error>;
 
 pub fn run(mut options: Options) -> Result<(), Problem> {
     if options.speed_test.is_none() && options.recovery.is_none() {
-        options.recovery = crate::recovery::usual_folder();
+        options.recovery = crate::home::recovery_folder();
     }
     let (event_loop, tablet) = platform::event_loop()?;
     let proxy = event_loop.create_proxy();
@@ -129,7 +129,7 @@ impl Open {
         tablet: &Tablet,
     ) -> Result<Self, Problem> {
         let testing = options.speed_test.is_some();
-        let window = Window::default_attributes()
+        let window = platform::with_icon(Window::default_attributes())
             .with_title("Drawer")
             .with_theme(Some(Theme::Dark))
             .with_inner_size(LogicalSize::new(1280.0, 800.0))

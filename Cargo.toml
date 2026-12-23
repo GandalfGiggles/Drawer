@@ -36,6 +36,8 @@ wgpu = { version = "30.0.2", default-features = false, features = ["std", "parki
 # The same version that winit uses, so nothing is built twice.
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_Input", "Win32_UI_Input_Pointer", "Win32_UI_WindowsAndMessaging"] }
 winit = "0.30.13"
+# Only used while building: puts the icon into the program.
+winresource = "0.1.34"
 
 # Line numbers in crash reports, without gigabytes of debug files.
 [profile.dev]

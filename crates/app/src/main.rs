@@ -8,6 +8,7 @@ mod display;
 mod edit;
 mod files;
 mod headless;
+mod home;
 mod keys;
 mod layers;
 mod maker;

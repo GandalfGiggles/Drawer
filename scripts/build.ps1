@@ -10,6 +10,8 @@ Push-Location (Join-Path $drawerRoot 'code')
 try {
     if ($Check) {
         Invoke-Cargo fmt --all --check
+        powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'licences.ps1') -Check
+        if ($LASTEXITCODE -ne 0) { exit 1 }
         Wait-Memory
         Invoke-Cargo clippy --release --workspace --all-targets --locked '--' -D warnings
         Wait-Memory

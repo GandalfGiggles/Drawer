@@ -332,6 +332,10 @@ pub enum Question {
         name: String,
         minutes: u64,
     },
+    /// Which Drawer this is, where it keeps things, and whose work is in it.
+    About {
+        folder: String,
+    },
     /// Something did not work.
     Problem(String),
 }
