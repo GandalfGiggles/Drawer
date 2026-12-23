@@ -349,7 +349,7 @@ mod tests {
         drawer.document().unwrap();
         assert!(!drawer.crew.studio.is_unsaved());
         drawer.crew.stop();
-        let desk = project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]) };
+        let desk = project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]), own: 0 };
         assert!(same(&wanted, &project::open(&file, desk).unwrap().document));
     }
 
@@ -594,7 +594,7 @@ mod tests {
     }
 
     fn desk() -> project::Desk {
-        project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]) }
+        project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]), own: 0 }
     }
 
     #[test]
@@ -744,6 +744,105 @@ mod tests {
         write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
     }
 
+    /// `DRAWER_OWN=file.png cargo test --release -p app -- --ignored own_brush_samples`
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn own_brush_samples() {
+        use brush::{Grain, Recipe, Shape, Tip};
+        let file = std::env::var_os("DRAWER_OWN").expect("the name of a file");
+        let options = Options { canvas: [1500, 1040], ..Default::default() };
+        let mut drawer = Headless::start([1920, 1200], 1.0, &options).unwrap();
+        lock(&drawer.crew.shared().settings).maker = true;
+        drawer.crew.shared().refresh_panels();
+        std::thread::sleep(Duration::from_millis(300));
+        act(&mut drawer, Action::FullSize);
+        drawer.settle().unwrap();
+        let leaf: Vec<u8> = (0..Tip::SIDE * Tip::SIDE)
+            .map(|i| {
+                let [x, y] = [i % Tip::SIDE, i / Tip::SIDE].map(|v| v as f32 / 128.0 - 1.0);
+                let wide = 0.45 * (1.0 - y * y);
+                if x.abs() < wide && x.abs() > 0.03 { 255 } else { 0 }
+            })
+            .collect();
+        let leaf = Shape::Drawn(Tip::new(&leaf).unwrap());
+        let new = Recipe::NEW;
+        let recipes = [
+            ("Round", 30.0, new),
+            (
+                "Lettering",
+                46.0,
+                Recipe { height: 0.15, angle: -45.0, thinner: 0.0, hardness: 1.0, ..new },
+            ),
+            (
+                "Airbrush",
+                90.0,
+                Recipe { hardness: 0.0, flow: 0.15, thinner: 0.0, fainter: 1.0, ..new },
+            ),
+            (
+                "Chalk",
+                46.0,
+                Recipe { grain: Grain::Rough, depth: 1.0, flow: 0.6, thinner: 0.3, ..new },
+            ),
+            (
+                "Marker",
+                40.0,
+                Recipe { shape: Shape::Square, height: 0.5, angle: 20.0, thinner: 0.0, ..new },
+            ),
+            ("Dots", 24.0, Recipe { spacing: 1.6, hardness: 1.0, thinner: 0.7, ..new }),
+            (
+                "Spray",
+                9.0,
+                Recipe { scatter: 3.0, spacing: 0.3, thinner: 0.6, hardness: 1.0, ..new },
+            ),
+            (
+                "Leaves",
+                60.0,
+                Recipe {
+                    shape: leaf,
+                    turning: 1.0,
+                    scatter: 0.6,
+                    spacing: 0.5,
+                    thinner: 0.6,
+                    ..new
+                },
+            ),
+        ];
+        for (i, (name, size, recipe)) in recipes.into_iter().enumerate() {
+            act(&mut drawer, Action::NewBrush);
+            let id = lock(&drawer.crew.shared().settings).own;
+            act(&mut drawer, Action::NameBrush(id, name.to_owned()));
+            {
+                let mut settings = lock(&drawer.crew.shared().settings);
+                settings.brush.recipe = recipe;
+                settings.brush.size = size;
+                settings.brush.color = [[30, 40, 90], [170, 50, 60], [30, 120, 90]][i % 3];
+            }
+            let y = 80.0 + 122.0 * i as f64;
+            let begin = Instant::now();
+            for (from, wave) in [(60.0, false), (800.0, true)] {
+                let place = |t: f64| {
+                    let show = lock(&drawer.crew.shared().show);
+                    let bend = if wave { (t * 12.0).sin() * 34.0 } else { 0.0 };
+                    show.motion.view().to_window([from + 620.0 * t, y + bend], show.window())
+                };
+                let places: Vec<_> = (0..=200).map(|i| place(f64::from(i) / 200.0)).collect();
+                let studio = &mut drawer.crew.studio;
+                for (i, place) in places.into_iter().enumerate() {
+                    let t = i as f32 / 200.0;
+                    let pressure = if wave { 1.0 } else { 4.0 * t * (1.0 - t) };
+                    let pen = Pen { pressure, tilt: [0.0; 2], eraser: false };
+                    studio.pen(place, pen, i < 200, begin);
+                }
+            }
+        }
+        drawer.document().unwrap();
+        drawer.crew.shared().refresh_panels();
+        std::thread::sleep(Duration::from_millis(500));
+        drawer.settle().unwrap();
+        let screen = drawer.crew.stop().unwrap();
+        write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
+    }
+
     /// How wide the line is in this column of the drawing.
     fn width_at(document: &Document, x: usize) -> usize {
         let tiles = &document.layers[0].tiles;
@@ -870,6 +969,68 @@ mod tests {
         let settings = *lock(&drawer.crew.shared().settings);
         assert_eq!(settings.frame_rate, render::FrameRate::Fixed(180));
         assert_eq!(settings.firmness, 0.5);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn own_brushes_stay_for_the_next_start() {
+        let folder = Folder::new("own-brushes");
+        let settings = |drawer: &Headless| *lock(&drawer.crew.shared().settings);
+        let names = |drawer: &Headless| {
+            let shelf = lock(&drawer.crew.shared().shelf);
+            shelf.iter().map(|brush| brush.name.clone()).collect::<Vec<_>>()
+        };
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        // Nothing to choose yet: the panel opens, and the brush stays.
+        act(&mut drawer, Action::Choose(brush::Kind::Own));
+        assert!(settings(&drawer).maker && settings(&drawer).brush.kind == brush::Kind::Ink);
+        act(&mut drawer, Action::NewBrush);
+        let first = settings(&drawer).own;
+        act(&mut drawer, Action::NameBrush(first, "Flat".into()));
+        {
+            let mut settings = lock(&drawer.crew.shared().settings);
+            settings.brush.recipe.height = 0.25;
+            settings.brush.recipe.hardness = 1.0;
+            settings.brush.recipe.thinner = 0.0;
+            settings.brush.size = 80.0;
+        }
+        act(&mut drawer, Action::CopyBrush);
+        let second = settings(&drawer).own;
+        lock(&drawer.crew.shared().settings).brush.recipe.height = 1.0;
+        act(&mut drawer, Action::ChooseOwn(first));
+        assert_eq!(settings(&drawer).brush.recipe.height, 0.25);
+
+        // It draws as flat as it says, and the file knows which brush it was.
+        let line = [[300.0, 500.0], [1200.0, 500.0]];
+        drawer.line(&line, [3000.0; 2]);
+        assert!(width_at(&drawer.document().unwrap().0, 700).abs_diff(20) <= 1);
+        let path = folder.0.join("flat.drawer");
+        drawer.save(&path).unwrap();
+        act(&mut drawer, Action::Choose(brush::Kind::Ink));
+        drawer.crew.stop();
+
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        assert_eq!(names(&drawer), ["Flat", "Flat copy"]);
+        act(&mut drawer, Action::Choose(brush::Kind::Own));
+        let brush = settings(&drawer).brush;
+        assert_eq!((brush.recipe.height, brush.size), (0.25, 80.0));
+        act(&mut drawer, Action::ChooseOwn(second));
+        assert_eq!(settings(&drawer).brush.recipe.height, 1.0);
+        drawer.crew.studio.open_this(path.clone());
+        let opened = drawer.wait_for(|message| matches!(message, Message::Opened { .. })).unwrap();
+        drawer.crew.studio.hear(opened);
+        assert_eq!((settings(&drawer).own, settings(&drawer).brush.recipe.height), (first, 0.25));
+
+        act(&mut drawer, Action::DeleteBrush(first));
+        assert_eq!(settings(&drawer).brush.kind, brush::Kind::Ink);
+        drawer.crew.stop();
+        // Without the brush the drawing opens all the same.
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        assert_eq!(names(&drawer), ["Flat copy"]);
+        drawer.crew.studio.open_this(path);
+        let opened = drawer.wait_for(|message| matches!(message, Message::Opened { .. })).unwrap();
+        drawer.crew.studio.hear(opened);
+        assert_eq!(settings(&drawer).brush.kind, brush::Kind::Ink);
         drawer.crew.stop();
     }
 

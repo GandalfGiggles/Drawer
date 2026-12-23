@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use brush::{Brush, Kind};
+use brush::{Brush, Kind, Recipe};
 use canvas::{Document, TILE, Tile, TilePixels, View};
 use project::{Desk, OpenError, Saved, open, save};
 
@@ -16,9 +16,11 @@ const DESK: Desk = Desk {
         opacity: 0.4,
         color: [250, 128, 3],
         erases: false,
+        recipe: Recipe::NEW,
     },
+    own: u64::MAX - 5,
 };
-const OTHER_DESK: Desk = Desk { view: None, brush: Brush::ink(5.0, [0, 0, 0]) };
+const OTHER_DESK: Desk = Desk { view: None, brush: Brush::ink(5.0, [0, 0, 0]), own: 0 };
 
 /// A folder for one test, gone afterwards.
 struct Folder(PathBuf);
@@ -345,7 +347,7 @@ fn files_of_every_version_open() {
     std::fs::write(&path, old).unwrap();
     // There was only ink then. What the file does not know stays as it was.
     let brush = Brush { size: DESK.brush.size, color: DESK.brush.color, ..OTHER_DESK.brush };
-    check(&drawing(), &Desk { brush, ..DESK }, &path);
+    check(&drawing(), &Desk { brush, own: 0, ..DESK }, &path);
 }
 
 #[test]

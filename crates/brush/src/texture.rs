@@ -69,31 +69,42 @@ pub fn rough_paper() -> &'static [f32] {
     })
 }
 
-/// A round tip out of many bristles.
-pub struct Bristles {
+/// A square picture of a tip, from 0 to 1.
+pub struct Picture {
     pub side: usize,
     pub pixels: Vec<f32>,
 }
 
-/// The smallest picture that is still sharp enough for a mark this wide.
-pub fn bristles(wide: f32) -> &'static Bristles {
-    static ALL: OnceLock<Vec<Bristles>> = OnceLock::new();
-    let all = ALL.get_or_init(|| {
-        let mut all = vec![Bristles { side: BRISTLES, pixels: big_bristles() }];
-        while all.len() < SIZES {
-            let big = &all[all.len() - 1];
-            let side = big.side / 2;
-            let pixels = (0..side * side).map(|i| {
-                let at = (i / side * 2) * big.side + i % side * 2;
-                let four = [at, at + 1, at + big.side, at + big.side + 1];
-                four.iter().map(|&at| big.pixels[at]).sum::<f32>() * 0.25
-            });
-            let pixels = pixels.collect();
-            all.push(Bristles { side, pixels });
-        }
-        all
-    });
-    all.iter().rev().find(|tip| tip.side as f32 >= wide).unwrap_or(&all[0])
+impl Picture {
+    /// The smallest one that is still sharp enough for a mark this wide.
+    pub fn for_width(all: &[Self], wide: f32) -> &Self {
+        all.iter().rev().find(|tip| tip.side as f32 >= wide).unwrap_or(&all[0])
+    }
+}
+
+/// The picture and others, each half as wide as the one before.
+pub fn smaller_ones(biggest: Picture, count: usize) -> Vec<Picture> {
+    let mut all = vec![biggest];
+    while all.len() < count {
+        let big = &all[all.len() - 1];
+        let side = big.side / 2;
+        let pixels = (0..side * side).map(|i| {
+            let at = (i / side * 2) * big.side + i % side * 2;
+            let four = [at, at + 1, at + big.side, at + big.side + 1];
+            four.iter().map(|&at| big.pixels[at]).sum::<f32>() * 0.25
+        });
+        let pixels = pixels.collect();
+        all.push(Picture { side, pixels });
+    }
+    all
+}
+
+/// A round tip out of many bristles, for a mark this wide.
+pub fn bristles(wide: f32) -> &'static Picture {
+    static ALL: OnceLock<Vec<Picture>> = OnceLock::new();
+    let all =
+        ALL.get_or_init(|| smaller_ones(Picture { side: BRISTLES, pixels: big_bristles() }, SIZES));
+    Picture::for_width(all, wide)
 }
 
 fn big_bristles() -> Vec<f32> {

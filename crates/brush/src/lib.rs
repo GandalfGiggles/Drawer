@@ -7,7 +7,9 @@
 mod build_up;
 mod ink;
 mod line;
+mod own;
 mod stroke;
 mod texture;
 
+pub use own::{Grain, Recipe, Shape, Tip};
 pub use stroke::{Brush, Kind, Stroke};

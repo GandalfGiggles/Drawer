@@ -17,6 +17,7 @@ use render::{FrameRate, FrameStats, PanelPicture};
 
 use crate::motion::Motion;
 use crate::panel_thread::PanelEvent;
+use crate::shelf::OwnBrush;
 
 #[derive(Default)]
 pub struct Shared {
@@ -25,6 +26,8 @@ pub struct Shared {
     pub fresh: Mutex<Fresh>,
     pub panels: Mutex<PanelNews>,
     pub settings: Mutex<Settings>,
+    /// The brushes that the user made.
+    pub shelf: Mutex<Vec<OwnBrush>>,
     pub status: Mutex<Status>,
     /// The way to the panels thread, once it runs.
     pub to_panels: OnceLock<Sender<PanelEvent>>,
@@ -145,7 +148,11 @@ pub struct PanelNews {
 pub struct Settings {
     pub brush: Brush,
     /// Size and opacity of every other brush, first to draw, then to erase.
-    pub kept: [[(f32, f32); 4]; 2],
+    pub kept: [[(f32, f32); 5]; 2],
+    /// The brush of the user that is used, or was the last time. 0 is none.
+    pub own: u64,
+    /// The panel to make brushes is open.
+    pub maker: bool,
     pub frame_rate: FrameRate,
     /// Quick lines get thinner.
     pub speed_pressure: bool,
@@ -164,7 +171,12 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             brush: Brush::ink(12.0, [20, 20, 24]),
-            kept: [[(12.0, 1.0), (120.0, 1.0), (60.0, 1.0), (10.0, 1.0)], [(40.0, 1.0); 4]],
+            kept: [
+                [(12.0, 1.0), (120.0, 1.0), (60.0, 1.0), (10.0, 1.0), (30.0, 1.0)],
+                [(40.0, 1.0); 5],
+            ],
+            own: 0,
+            maker: false,
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
             firmness: 0.0,
@@ -182,6 +194,14 @@ impl Settings {
         let (size, opacity) = self.kept[usize::from(erases)][kind as usize];
         self.brush = Brush { kind, size, opacity, erases, ..now };
         self.picking = false;
+    }
+
+    /// Takes a brush of the user to draw with.
+    pub fn choose_own(&mut self, own: &OwnBrush) {
+        self.choose(Kind::Own, false);
+        self.own = own.id;
+        self.brush =
+            Brush { size: own.size, opacity: own.opacity, recipe: own.recipe, ..self.brush };
     }
 
     /// The brush that comes back after erasing.

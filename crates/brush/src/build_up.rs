@@ -4,7 +4,7 @@ use canvas::{TILE, fast};
 
 use crate::ink::Part;
 use crate::line::Mark;
-use crate::texture::{Bristles, PAPER};
+use crate::texture::{PAPER, Picture};
 
 fast! {
     /// Strongest in the middle, nothing at the edge.
@@ -58,7 +58,7 @@ fast! {
         cover: &mut [f32],
         mark: &Mark,
         part: Part,
-        tip: &Bristles,
+        tip: &Picture,
         paper: &[f32],
         corner: [usize; 2],
     ) {

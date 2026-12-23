@@ -2,12 +2,13 @@
 #   speed.ps1             with 4 cores
 #   speed.ps1 -Fps 0      as many pictures as possible, to see how much room is left
 #   speed.ps1 -Kind soft   another brush: ink, soft, textured or pencil
+#   speed.ps1 -Kind own -Own file.brush   one that somebody made. Without -Own a new one
 #   speed.ps1 -Weaker     with 2 cores and 2 painting threads, to see what a weaker PC would do
 # Other programs that are busy make the numbers worse.
 param([int[]]$Brushes = @(10, 50, 200, 500, 1000), [string]$Picture = '3840x2160',
       [string]$Canvas = '4000x4000', [int]$Seconds = 4, [int]$Fps = 180, [switch]$Weaker,
-      [ValidateSet('ink', 'soft', 'textured', 'pencil')][string]$Kind = 'ink',
-      [string]$Program)
+      [ValidateSet('ink', 'soft', 'textured', 'pencil', 'own')][string]$Kind = 'ink',
+      [string]$Own, [string]$Program)
 
 $ErrorActionPreference = 'Stop'
 $drawerRoot = Split-Path (Split-Path $PSScriptRoot)
@@ -20,6 +21,7 @@ Write-Output ('Canvas {0}, picture {1}, {2} fps wanted, processor already {3:N0}
 Write-Output 'brush | fps | 99% gap | slowest | brush avg/99%/slowest | picture avg/99%/slowest | hand to picture avg/99%/slowest | finished on the graphics chip avg/99%/slowest'
 foreach ($brush in $Brushes) {
     $words = '--no-window', $Picture, '--speed-test', "`"$report`"", '--seconds', $Seconds, '--brush', $brush, '--canvas', $Canvas, '--kind', $Kind
+    if ($Own) { $words += '--own', "`"$Own`"" }
     if ($Fps) { $words += '--fps', $Fps } else { $words += '--unlimited' }
     if ($Weaker) { $words += '--threads', 2 }
     $drawer = Start-Process $program -ArgumentList $words -PassThru -WindowStyle Hidden

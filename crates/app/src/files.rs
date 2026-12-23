@@ -9,6 +9,7 @@ use project::{Desk, EXTENSION, Saved};
 
 use crate::recovery::Recovery;
 use crate::remember::FILE;
+use crate::shelf::{self, OwnBrush};
 use crate::studio::{Alarm, Message, Tell};
 
 pub enum FileJob {
@@ -40,6 +41,9 @@ pub enum FileJob {
     ClearRecovery,
     /// The settings that stay for the next start.
     Remember(String),
+    /// A brush that the user made or changed.
+    KeepBrush(OwnBrush),
+    DeleteBrush(u64),
     /// Drawer has to stop, but not because the user wanted to.
     KeepRecovery,
     /// Opens what a crash left behind.
@@ -114,6 +118,19 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
                         (folder.with_file_name(FILE), folder.with_file_name("settings.new"));
                     // If it does not work, the next start only has the old settings.
                     let _ = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &file));
+                }
+            }
+            FileJob::KeepBrush(_) | FileJob::DeleteBrush(_) => {
+                let Some(folder) = folder.map(|folder| folder.with_file_name(shelf::FOLDER)) else {
+                    continue;
+                };
+                let result = match &job {
+                    FileJob::KeepBrush(brush) => shelf::keep(&folder, brush),
+                    FileJob::DeleteBrush(id) => shelf::delete(&folder, *id),
+                    _ => Ok(()),
+                };
+                if let Err(problem) = result {
+                    tell(Message::BrushesNotKept(problem.to_string()));
                 }
             }
             FileJob::KeepRecovery => keep = true,

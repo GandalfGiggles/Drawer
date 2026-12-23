@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use brush::{Brush, Kind};
+use brush::{Brush, Kind, Recipe};
 use canvas::{Document, MAX_SIDE, View};
 use input::{Pen, SpeedPressure, StrokePoint, feel};
 use project::Desk;
@@ -18,6 +18,7 @@ use crate::options::Options;
 use crate::painter::{self, Job};
 use crate::remember;
 use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, lock};
+use crate::shelf::{self, OwnBrush};
 
 /// One step of the wheel.
 const ZOOM_STEP: f64 = 1.2;
@@ -54,6 +55,8 @@ pub enum Message {
     Tick,
     /// How an autosave went.
     Recovered(Result<(), String>),
+    /// A brush of the user could not be written or deleted.
+    BrushesNotKept(String),
     /// A crash left a drawing behind.
     Found {
         name: String,
@@ -93,6 +96,12 @@ pub enum Action {
     Smaller,
     Bigger,
     Choose(Kind),
+    /// Brushes that the user made, by their number.
+    ChooseOwn(u64),
+    NewBrush,
+    CopyBrush,
+    NameBrush(u64, String),
+    DeleteBrush(u64),
     /// Erases, or draws again.
     Eraser,
     Brush,
@@ -169,6 +178,8 @@ pub struct Studio {
     pen_touches: bool,
     /// The settings as they are in their file.
     remembered: String,
+    /// The brushes of the user as they are in their files.
+    kept: Vec<OwnBrush>,
     /// The button that holds it.
     button: Button,
     path: Option<PathBuf>,
@@ -202,6 +213,7 @@ impl Studio {
             pen: None,
             pen_touches: false,
             remembered: String::new(),
+            kept: Vec::new(),
             button: Button::Left,
             path: None,
             changes: 0,
@@ -213,6 +225,7 @@ impl Studio {
             wishes: VecDeque::new(),
         };
         studio.remembered = remember::write(&lock(&studio.shared.settings));
+        studio.kept.clone_from(&lock(&studio.shared.shelf));
         let [width, height] = options.canvas.map(|side| side.clamp(1, studio.max_side));
         let document = Document::new(width, height).expect("a possible size");
         studio.start(Box::new(document), None);
@@ -254,8 +267,14 @@ impl Studio {
         }
     }
 
-    /// Keeps the settings for the next start, if they changed.
+    /// Keeps the settings and the brushes for the next start, if they changed.
     fn remember(&mut self) {
+        self.put_back();
+        let shelf = lock(&self.shared.shelf).clone();
+        for brush in shelf.iter().filter(|brush| !self.kept.contains(brush)) {
+            let _ = self.files.send(FileJob::KeepBrush(brush.clone()));
+        }
+        self.kept = shelf;
         let text = remember::write(&lock(&self.shared.settings));
         if text != self.remembered {
             let _ = self.files.send(FileJob::Remember(text.clone()));
@@ -473,7 +492,58 @@ impl Studio {
             }
             Action::Smaller => self.resize_brush(1.0 / 1.15),
             Action::Bigger => self.resize_brush(1.15),
-            Action::Choose(kind) => self.choose(|_| (kind, false)),
+            Action::Choose(Kind::Own) => {
+                let last = lock(&self.shared.settings).own;
+                let shelf = lock(&self.shared.shelf);
+                let brush = shelf.iter().find(|brush| brush.id == last).or(shelf.first());
+                let id = brush.map(|brush| brush.id);
+                drop(shelf);
+                match id {
+                    Some(id) => self.choose_own(id),
+                    None => {
+                        lock(&self.shared.settings).maker = true;
+                        self.shared.note("You have no brushes of your own yet");
+                    }
+                }
+            }
+            Action::Choose(kind) => {
+                self.put_back();
+                self.choose(|_| (kind, false));
+            }
+            Action::ChooseOwn(id) => self.choose_own(id),
+            Action::NewBrush => self.add_brush(None),
+            Action::CopyBrush => {
+                self.put_back();
+                let own = lock(&self.shared.settings).own;
+                let brush = lock(&self.shared.shelf).iter().find(|brush| brush.id == own).cloned();
+                if brush.is_some() {
+                    self.add_brush(brush);
+                }
+            }
+            Action::NameBrush(id, name) => {
+                let mut shelf = lock(&self.shared.shelf);
+                if let Some(brush) = shelf.iter_mut().find(|brush| brush.id == id) {
+                    brush.name = name;
+                }
+                drop(shelf);
+                self.shared.refresh_panels();
+            }
+            Action::DeleteBrush(id) => {
+                lock(&self.shared.shelf).retain(|brush| brush.id != id);
+                self.kept.retain(|brush| brush.id != id);
+                let _ = self.files.send(FileJob::DeleteBrush(id));
+                let mut settings = lock(&self.shared.settings);
+                if settings.own == id {
+                    settings.own = 0;
+                    if settings.brush.kind == Kind::Own {
+                        let erases = settings.brush.erases;
+                        settings.choose(Kind::Ink, erases);
+                    }
+                }
+                drop(settings);
+                self.shared.bell.ring(Rung::Once);
+                self.shared.refresh_panels();
+            }
             Action::Eraser => self.choose(|now| (now.kind, !now.erases)),
             Action::Brush => self.choose(|now| (now.kind, false)),
             Action::Pick => {
@@ -554,6 +624,44 @@ impl Studio {
         drop(settings);
         self.shared.bell.ring(Rung::Once);
         self.shared.refresh_panels();
+    }
+
+    // Brushes of the user
+
+    /// Puts what was changed about the own brush back on the shelf.
+    fn put_back(&self) {
+        let settings = *lock(&self.shared.settings);
+        if settings.brush.kind == Kind::Own {
+            let now = settings.drawing_brush();
+            let mut shelf = lock(&self.shared.shelf);
+            if let Some(brush) = shelf.iter_mut().find(|brush| brush.id == settings.own) {
+                (brush.recipe, brush.size, brush.opacity) = (now.recipe, now.size, now.opacity);
+            }
+        }
+    }
+
+    fn choose_own(&mut self, id: u64) {
+        self.put_back();
+        let brush = lock(&self.shared.shelf).iter().find(|brush| brush.id == id).cloned();
+        if let Some(brush) = brush {
+            lock(&self.shared.settings).choose_own(&brush);
+        }
+        self.shared.bell.ring(Rung::Once);
+        self.shared.refresh_panels();
+    }
+
+    fn add_brush(&mut self, like: Option<OwnBrush>) {
+        let mut shelf = lock(&self.shared.shelf);
+        let brush = match like {
+            Some(OwnBrush { name, recipe, size, opacity, .. }) => {
+                OwnBrush::new(&shelf, format!("{name} copy"), recipe, size, opacity)
+            }
+            None => OwnBrush::new(&shelf, shelf::free_name(&shelf), Recipe::NEW, 30.0, 1.0),
+        };
+        let id = brush.id;
+        shelf.push(brush);
+        drop(shelf);
+        self.choose_own(id);
     }
 
     // Files
@@ -682,11 +790,13 @@ impl Studio {
     }
 
     fn desk(&self) -> Desk {
-        let brush = lock(&self.shared.settings).drawing_brush();
+        let settings = *lock(&self.shared.settings);
+        let brush = settings.drawing_brush();
+        let own = if brush.kind == Kind::Own { settings.own } else { 0 };
         let show = lock(&self.shared.show);
         // A drawing that fills the window should fill any other window too.
         let view = (!show.fitted).then(|| show.motion.view());
-        Desk { view, brush }
+        Desk { view, brush, own }
     }
 
     /// Another drawing takes the place of this one.
@@ -703,10 +813,18 @@ impl Studio {
         }
         drop(show);
         if let Some(desk) = desk {
+            self.put_back();
+            let own = lock(&self.shared.shelf).iter().find(|own| own.id == desk.own).cloned();
             let mut settings = lock(&self.shared.settings);
-            settings.choose(desk.brush.kind, false);
+            match (desk.brush.kind, own) {
+                (Kind::Own, Some(own)) => settings.choose_own(&own),
+                // It was made on another computer, or is deleted.
+                (Kind::Own, None) => settings.choose(Kind::Ink, false),
+                (kind, _) => settings.choose(kind, false),
+            }
             let size = desk.brush.size.clamp(SMALLEST_BRUSH, BIGGEST_BRUSH);
-            settings.brush = Brush { size, ..desk.brush };
+            let Brush { opacity, color, .. } = desk.brush;
+            settings.brush = Brush { size, opacity, color, ..settings.brush };
         }
         self.clear_recovery();
         self.path = None;
@@ -790,6 +908,9 @@ impl Studio {
                 self.remember();
             }
             Message::Recovered(Ok(())) => {}
+            Message::BrushesNotKept(problem) => {
+                self.shared.note(format!("Your brushes can't be saved: {problem}"));
+            }
             Message::Recovered(Err(problem)) => {
                 self.autosaved = None;
                 self.shared.note(format!("Autosave does not work: {problem}"));

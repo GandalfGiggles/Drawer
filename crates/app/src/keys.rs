@@ -39,6 +39,9 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
         return None;
     }
     // Where these signs are hard to type, the keys at the same place work too.
+    if letter == "5" {
+        return Some(Action::Choose(brush::Kind::Own));
+    }
     if let Some(kind) = "1234".find(letter.as_str()).filter(|_| letter.len() == 1) {
         return Some(Action::Choose(brush::Kind::ALL[kind]));
     }
@@ -76,7 +79,8 @@ mod tests {
             assert_eq!(press(key, ModifiersState::empty()), Some(Action::Choose(kind)));
         }
         assert_eq!(press("", ModifiersState::empty()), None);
-        assert_eq!(press("5", ModifiersState::empty()), None);
+        assert_eq!(press("5", ModifiersState::empty()), Some(Action::Choose(brush::Kind::Own)));
+        assert_eq!(press("6", ModifiersState::empty()), None);
         assert_eq!(press("1", command), Some(Action::FullSize));
         assert_eq!(press("e", ModifiersState::empty()), Some(Action::Eraser));
         assert_eq!(press("b", ModifiersState::empty()), Some(Action::Brush));

@@ -11,6 +11,7 @@ use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
 use crate::remember::{self, FILE};
 use crate::shared::{Rung, Shared, lock};
+use crate::shelf;
 use crate::speed_test::SpeedTest;
 use crate::studio::{Message, Studio, Tell};
 use crate::{display, robot};
@@ -60,7 +61,13 @@ impl Crew {
                 settings.frame_rate = options.frame_rate;
             }
             settings.choose(options.kind, false);
+            if let Some(own) = options.own.as_deref().and_then(shelf::read_one) {
+                settings.choose_own(&own);
+            }
             settings.brush.size = options.brush.unwrap_or(settings.brush.size);
+        }
+        if let Some(folder) = &options.recovery {
+            *lock(&shared.shelf) = shelf::read_all(&folder.with_file_name(shelf::FOLDER));
         }
         let mut studio = Studio::new(Arc::clone(&shared), tell, screen.max_side(), options);
         if let Some(path) = &options.open {

@@ -160,6 +160,8 @@ fn read_desk(file: &Connection, usual: Desk) -> Result<Desk, OpenError> {
         opacity: opacity.unwrap_or(usual.brush.opacity),
         color: color.unwrap_or(usual.brush.color),
         erases: false,
+        recipe: usual.brush.recipe,
     };
-    Ok(Desk { view, brush })
+    let own = info::<i64>(file, "brush_own")?.unwrap_or_default() as u64;
+    Ok(Desk { view, brush, own })
 }

@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use crate::build_up::{cover_softly, cover_with_bristles, cover_with_pencil};
 use crate::ink::{Part, cover_with_ink, put_over, take_away};
 use crate::line::{Line, Mark};
+use crate::own::{Recipe, cover_with_own};
 use crate::texture::{bristles, fine_paper, rough_paper};
 
 /// How far the edge between two marks may be from a perfect line, in pixels.
@@ -28,9 +29,12 @@ pub enum Kind {
     Textured,
     /// Graphite on fine paper.
     Pencil,
+    /// Made by the user. How it is comes from the recipe of the brush.
+    Own,
 }
 
 impl Kind {
+    /// The ones that come with Drawer.
     pub const ALL: [Self; 4] = [Self::Ink, Self::Soft, Self::Textured, Self::Pencil];
 
     /// The name in files. Never change one: old files have them.
@@ -40,11 +44,12 @@ impl Kind {
             Self::Soft => "soft",
             Self::Textured => "textured",
             Self::Pencil => "pencil",
+            Self::Own => "own",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
+        Self::ALL.into_iter().chain([Self::Own]).find(|kind| kind.name() == name)
     }
 }
 
@@ -59,21 +64,26 @@ pub struct Brush {
     pub color: [u8; 3],
     /// Takes paint away instead of leaving some.
     pub erases: bool,
+    /// Only counts for `Kind::Own`.
+    pub recipe: Recipe,
 }
 
 impl Brush {
     pub const fn ink(size: f32, color: [u8; 3]) -> Self {
-        Self { kind: Kind::Ink, size, opacity: 1.0, color, erases: false }
+        Self { kind: Kind::Ink, size, opacity: 1.0, color, erases: false, recipe: Recipe::NEW }
     }
 
     /// `number` counts the marks of a stroke.
     fn mark(&self, point: &StrokePoint, number: u32) -> Mark {
         let pressure = point.pressure.clamp(0.0, 1.0);
+        if self.kind == Kind::Own {
+            return self.recipe.mark([point.x, point.y], pressure, self.size, number);
+        }
         // A pencil gets lighter rather than thinner.
         let least = if self.kind == Kind::Pencil { 0.6 } else { LEAST_WIDTH };
         let width = least + (1.0 - least) * pressure;
         let flow = match self.kind {
-            Kind::Ink => 1.0,
+            Kind::Ink | Kind::Own => 1.0,
             Kind::Soft => 0.05 + 0.35 * pressure,
             Kind::Textured => 0.7 + 0.3 * pressure,
             Kind::Pencil => 0.2 + 0.7 * pressure,
@@ -90,7 +100,15 @@ impl Brush {
             Kind::Soft => (mark.radius * 0.16).max(0.5),
             Kind::Textured => (mark.radius * 0.24).max(1.0),
             Kind::Pencil => (mark.radius * 0.3).max(0.5),
+            Kind::Own => (mark.radius * 2.0 * self.recipe.step()).max(0.5),
         }
+    }
+
+    /// How far a mark can reach, with its soft edge.
+    fn reach(&self, mark: &Mark) -> f32 {
+        let radius = mark.radius.max(1.0);
+        let radius = if self.kind == Kind::Own { self.recipe.reach(radius) } else { radius };
+        radius + 0.5
     }
 }
 
@@ -157,11 +175,12 @@ impl Stroke {
         let size = [document.width() as usize, document.height() as usize];
         let tiles = &mut document.layer_mut(self.layer).expect("the layer is still there").tiles;
 
+        let brush = self.brush;
         let touched: BTreeSet<usize> = marks
             .iter()
             .flat_map(|mark| {
-                let columns = tiles_under(mark.x, mark.radius, tiles.across());
-                let rows = tiles_under(mark.y, mark.radius, tiles.down());
+                let columns = tiles_under(mark.x, brush.reach(mark), tiles.across());
+                let rows = tiles_under(mark.y, brush.reach(mark), tiles.down());
                 rows.flat_map(move |row| columns.clone().map(move |column| (column, row)))
             })
             .filter_map(|(column, row)| tiles.index(column, row))
@@ -184,7 +203,6 @@ impl Stroke {
             })
             .collect();
 
-        let brush = self.brush;
         let across = tiles.across();
         let patches: Vec<_> = work
             .par_iter_mut()
@@ -230,20 +248,14 @@ fn tip(brush: Brush, marks: &mut Vec<Mark>, count: &mut u32) -> impl FnMut(&Stro
     }
 }
 
-/// How far a mark can reach, with its soft edge.
-fn reach(radius: f32) -> f32 {
-    radius.max(1.0) + 0.5
-}
-
 /// The columns, or the rows, of tiles that a mark can reach.
-fn tiles_under(place: f32, radius: f32, count: usize) -> Range<usize> {
+fn tiles_under(place: f32, reach: f32, count: usize) -> Range<usize> {
     let tile = |place: f32| (place / TILE as f32).floor().clamp(0.0, count as f32) as usize;
-    tile(place - reach(radius))..(tile(place + reach(radius)) + 1).min(count)
+    tile(place - reach)..(tile(place + reach) + 1).min(count)
 }
 
 /// The part of a tile, and of the drawing, that a mark can reach.
-fn part_under(mark: &Mark, column: usize, row: usize, size: [usize; 2]) -> Part {
-    let reach = reach(mark.radius);
+fn part_under(mark: &Mark, reach: f32, (column, row): (usize, usize), size: [usize; 2]) -> Part {
     let side = |place: f32, tile: usize, size: usize| {
         let corner = tile * TILE;
         let most = TILE.min(size.saturating_sub(corner)) as f32;
@@ -270,7 +282,7 @@ fn draw_tile(
     }
     let mut changed = Part::NOTHING;
     for mark in marks {
-        let part = part_under(mark, column, row, size);
+        let part = part_under(mark, brush.reach(mark), (column, row), size);
         if !part.is_empty() {
             let (x, y) = (mark.x - (column * TILE) as f32, mark.y - (row * TILE) as f32);
             let (cover, mark) = (&mut under.cover, Mark { x, y, ..*mark });
@@ -283,6 +295,7 @@ fn draw_tile(
                     cover_with_bristles(cover, &mark, part, tip, rough_paper(), corner);
                 }
                 Kind::Pencil => cover_with_pencil(cover, &mark, part, fine_paper(), corner),
+                Kind::Own => cover_with_own(cover, &mark, part, &brush.recipe, corner),
             }
             changed = changed.with(part);
         }
@@ -390,6 +403,89 @@ mod tests {
             assert!(pictures[0].iter().any(|&pixel| pixel != 0));
             pictures.sort();
             assert!(pictures[0] == pictures[2], "{kind:?}, size {size}");
+        }
+    }
+
+    /// Own brushes that use everything there is.
+    fn own_brushes() -> [Brush; 3] {
+        use crate::own::{Grain, Shape, Tip};
+        let leaf: Vec<u8> = (0..Tip::SIDE * Tip::SIDE)
+            .map(|i| {
+                let (x, y) = (i % Tip::SIDE, i / Tip::SIDE);
+                if x.abs_diff(128) + 3 * y.abs_diff(128) < 120 { 250 } else { 0 }
+            })
+            .collect();
+        let rough = Recipe {
+            shape: Shape::Square,
+            hardness: 0.3,
+            height: 0.5,
+            angle: 30.0,
+            grain: Grain::Rough,
+            depth: 0.7,
+            flow: 0.4,
+            fainter: 0.8,
+            ..Recipe::NEW
+        };
+        let leaves = Recipe {
+            shape: Shape::Drawn(Tip::new(&leaf).unwrap()),
+            turning: 1.0,
+            spacing: 0.7,
+            scatter: 0.6,
+            thinner: 0.5,
+            ..Recipe::NEW
+        };
+        [Recipe::NEW, rough, leaves].map(|recipe| Brush { kind: Kind::Own, recipe, ..ink(24.0) })
+    }
+
+    #[test]
+    fn own_brushes_do_not_depend_on_the_speed_either() {
+        for brush in own_brushes() {
+            for size in [1.5, 24.0, 150.0] {
+                let pictures = [1, 7, 1000].map(|at_once| {
+                    let mut document = Document::new(600, 400).unwrap();
+                    draw_with(&mut document, Brush { size, ..brush }, &wave(), at_once).unwrap();
+                    all_pixels(&document)
+                });
+                assert!(pictures[0].iter().any(|&pixel| pixel != 0));
+                assert!(pictures[0] == pictures[1] && pictures[1] == pictures[2], "{brush:?}");
+            }
+        }
+    }
+
+    /// The same as below, for the parts of own brushes.
+    #[test]
+    fn own_brushes_look_as_they_did_before() {
+        let looks = own_brushes().map(|brush| {
+            let mut document = Document::new(600, 400).unwrap();
+            draw_with(&mut document, brush, &wave(), 5).unwrap();
+            fingerprint(&all_pixels(&document))
+        });
+        let wanted =
+            [5_877_561_931_131_764_237, 10_544_646_691_592_751_333, 511_155_773_491_784_501];
+        assert_eq!(looks, wanted);
+    }
+
+    /// A tile that is not looked at would cut a corner off.
+    #[test]
+    fn corners_are_never_cut_off() {
+        for brush in own_brushes() {
+            for angle in [0.0, 20.0, 45.0] {
+                // The same dot, in the middle of a tile and where four of them meet.
+                let dots = [320.0, 256.0].map(|middle| {
+                    let mut document = Document::new(640, 640).unwrap();
+                    let recipe =
+                        Recipe { angle, turning: 0.0, scatter: 0.0, depth: 0.0, ..brush.recipe };
+                    let dot = [StrokePoint::mouse(middle, middle, 0.0); 2];
+                    let brush = Brush { recipe, size: 100.0, ..brush };
+                    draw_with(&mut document, brush, &dot, 1).unwrap();
+                    let at = |i| middle as usize - 100 + i;
+                    let tiles = &document.layers[0].tiles;
+                    (0..200 * 200)
+                        .map(|i| tiles.pixel(at(i % 200), at(i / 200)))
+                        .collect::<Vec<_>>()
+                });
+                assert!(dots[0] == dots[1], "{angle}: {brush:?}");
+            }
         }
     }
 

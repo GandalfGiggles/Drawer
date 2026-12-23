@@ -23,6 +23,8 @@ pub struct Options {
     pub demo: Option<PathBuf>,
     pub brush: Option<f32>,
     pub kind: brush::Kind,
+    /// The file of a brush that somebody made, to begin with.
+    pub own: Option<PathBuf>,
     /// Where autosave puts its files. `None`: no autosave.
     pub recovery: Option<PathBuf>,
     /// Threads that paint, such as 2 to see how a weaker computer does.
@@ -41,6 +43,7 @@ impl Default for Options {
             demo: None,
             brush: None,
             kind: brush::Kind::Ink,
+            own: None,
             recovery: None,
             threads: None,
             canvas: [4000, 4000],
@@ -68,6 +71,7 @@ impl Options {
                 "--no-window" => options.no_window = Some(size(name, &value()?)?),
                 "--demo" => options.demo = Some(value()?.into()),
                 "--brush" => options.brush = Some(number(name, &value()?, 1.0, 2000.0)?),
+                "--own" => options.own = Some(value()?.into()),
                 "--kind" => {
                     let kind = value()?.to_str().and_then(brush::Kind::from_name);
                     options.kind = kind.ok_or("--kind needs ink, soft, textured or pencil")?;

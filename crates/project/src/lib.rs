@@ -26,4 +26,6 @@ pub struct Desk {
     pub view: Option<View>,
     /// The one to draw with. It never erases.
     pub brush: Brush,
+    /// Which brush of the user it is, or 0. The brush itself is not in the file.
+    pub own: u64,
 }

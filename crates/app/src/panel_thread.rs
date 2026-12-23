@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use render::PanelPicture;
 
+use crate::maker::Maker;
 use crate::panels::{self, Facts};
 use crate::shared::{Rung, Shared, lock};
 use crate::studio::{Alarm, Message, Tell};
@@ -54,9 +55,10 @@ fn work(
     mut input: egui::RawInput,
 ) {
     let begun = Instant::now();
+    let mut maker = Maker::default();
     loop {
         let now = Instant::now();
-        let repaint = run(shared, tell, context, input.take(), begun);
+        let repaint = run(shared, tell, context, &mut maker, input.take(), begun);
         input.time = None;
         // Until something happens, or it is time to go on with an animation.
         let event = match now.checked_add(repaint) {
@@ -86,6 +88,7 @@ fn run(
     shared: &Shared,
     tell: &Tell,
     context: &egui::Context,
+    maker: &mut Maker,
     mut input: egui::RawInput,
     begun: Instant,
 ) -> Duration {
@@ -93,9 +96,10 @@ fn run(
     let before = *lock(&shared.settings);
     let facts = {
         let status = lock(&shared.status).clone();
+        let shelf = lock(&shared.shelf).clone();
         let show = lock(&shared.show);
         let over = show.pointer.is_some_and(|place| show.over_canvas(place));
-        Facts::new(status, &show, over)
+        Facts::new(status, &show, shelf, over)
     };
     let mut settings = before;
     let mut actions = Vec::new();
@@ -103,7 +107,7 @@ fn run(
     let output = context.run_ui(input, |ui| {
         settings = before;
         actions.clear();
-        panels::show(ui, &mut settings, &mut actions, &facts);
+        panels::show(ui, &mut settings, maker, &mut actions, &facts);
         free = ui.available_rect_before_wrap();
     });
 
@@ -119,6 +123,10 @@ fn run(
         if settings.brush.color != before.brush.color {
             now.brush.color = settings.brush.color;
         }
+        if settings.brush.recipe != before.brush.recipe && now.own == before.own {
+            now.brush.recipe = settings.brush.recipe;
+        }
+        now.maker ^= settings.maker != before.maker;
         if settings.frame_rate != before.frame_rate {
             now.frame_rate = settings.frame_rate;
         }

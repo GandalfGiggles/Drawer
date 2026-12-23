@@ -15,9 +15,10 @@ pub fn write(settings: &Settings) -> String {
         FrameRate::Fixed(rate) => rate.to_string(),
     };
     format!(
-        "frame rate = {rate}\nthinner when quick = {}\npen firmness = {:.3}\n",
+        "frame rate = {rate}\nthinner when quick = {}\npen firmness = {:.3}\nown brush = {:x}\n",
         if settings.speed_pressure { "yes" } else { "no" },
         settings.firmness,
+        settings.own,
     )
 }
 
@@ -43,6 +44,7 @@ pub fn read(text: &str, settings: &mut Settings) {
                     settings.firmness = firmness;
                 }
             }
+            "own brush" => settings.own = u64::from_str_radix(value, 16).unwrap_or(settings.own),
             _ => {}
         }
     }
@@ -61,7 +63,13 @@ mod tests {
             FrameRate::Fixed(180),
         ] {
             let usual = Settings::default();
-            let before = Settings { frame_rate, speed_pressure: true, firmness: -0.25, ..usual };
+            let before = Settings {
+                frame_rate,
+                speed_pressure: true,
+                firmness: -0.25,
+                own: u64::MAX,
+                ..usual
+            };
             let mut after = usual;
             read(&write(&before), &mut after);
             assert_eq!(after, before);
@@ -71,7 +79,10 @@ mod tests {
     #[test]
     fn nonsense_changes_nothing() {
         let mut settings = Settings::default();
-        read("frame rate = 5\npen firmness = NaN\nhello\n= =\npen firmness = 7", &mut settings);
+        read(
+            "frame rate = 5\npen firmness = NaN\nhello\n= =\nown brush = x\npen firmness = 7",
+            &mut settings,
+        );
         assert_eq!(settings, Settings::default());
     }
 }

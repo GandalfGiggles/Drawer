@@ -6,7 +6,9 @@ use egui::{Button, ComboBox, DragValue, Key, Modal, PopupCloseBehavior, Slider, 
 use render::{FrameRate, FrameStats};
 
 use crate::keys::COMMAND;
+use crate::maker::{self, Maker};
 use crate::shared::{BIGGEST_BRUSH, Question, SMALLEST_BRUSH, Settings, Show, Status};
+use crate::shelf::OwnBrush;
 use crate::studio::{Action, Answer};
 
 const FIXED_RATES: [u32; 6] = [60, 120, 144, 160, 180, 240];
@@ -24,10 +26,12 @@ pub struct Facts {
     pub picking: bool,
     /// The hand moves the drawing.
     pub moving: bool,
+    /// The brushes that the user made.
+    pub shelf: Vec<OwnBrush>,
 }
 
 impl Facts {
-    pub fn new(status: Status, show: &Show, over_canvas: bool) -> Self {
+    pub fn new(status: Status, show: &Show, shelf: Vec<OwnBrush>, over_canvas: bool) -> Self {
         let view = show.motion.view();
         Self {
             status,
@@ -38,17 +42,29 @@ impl Facts {
             over_canvas,
             picking: show.picking,
             moving: show.moving,
+            shelf,
         }
     }
 }
 
-pub fn show(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+pub fn show(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    maker: &mut Maker,
+    actions: &mut Vec<Action>,
+    facts: &Facts,
+) {
     egui::Panel::top("tools").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| tools(ui, settings, actions, facts));
     });
     egui::Panel::bottom("status").show(ui, |ui| {
         ui.horizontal(|ui| status(ui, settings, facts));
     });
+    if settings.maker {
+        egui::Panel::right("maker").resizable(false).show(ui, |ui| {
+            maker::show(ui, settings, maker, actions, &facts.shelf);
+        });
+    }
     if let Some(question) = &facts.status.question {
         ask(ui, question, actions);
     } else if facts.moving {
@@ -80,11 +96,20 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
             Kind::Soft => "Soft",
             Kind::Textured => "Textured",
             Kind::Pencil => "Pencil",
+            Kind::Own => "My brush",
         };
         let on = brush.kind == kind && !brush.erases;
         if ui.selectable_label(on, name).on_hover_text((number + 1).to_string()).clicked() {
             picked = Some(Action::Choose(kind));
         }
+    }
+    let own = brush.kind == Kind::Own && !brush.erases;
+    if ui
+        .selectable_label(own || settings.maker, "My brushes")
+        .on_hover_text("Make brushes and choose one. 5 takes the one you had last.")
+        .clicked()
+    {
+        settings.maker ^= true;
     }
     if ui
         .selectable_label(brush.erases, "Eraser")
@@ -276,6 +301,8 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
 
 #[cfg(test)]
 mod tests {
+    use brush::Shape;
+
     use super::*;
 
     fn some_stats(fps: f64, slowest_ms: f64, work_ms: f64, lag_ms: Option<f64>) -> FrameStats {
@@ -297,6 +324,8 @@ mod tests {
     struct Bar {
         context: egui::Context,
         settings: Settings,
+        maker: Maker,
+        shelf: Vec<OwnBrush>,
         actions: Vec<Action>,
         question: Option<Question>,
         time: f64,
@@ -307,6 +336,8 @@ mod tests {
             Self {
                 context: egui::Context::default(),
                 settings: Settings::default(),
+                maker: Maker::default(),
+                shelf: Vec::new(),
                 actions: Vec::new(),
                 question: None,
                 time: 0.0,
@@ -330,11 +361,11 @@ mod tests {
                 ..Default::default()
             };
             let shown = Show { screen_hz: Some(160.0), size: [4000, 3000], ..Default::default() };
-            let facts = Facts::new(status, &shown, false);
+            let facts = Facts::new(status, &shown, self.shelf.clone(), false);
             let mut actions = Vec::new();
             let output = self.context.run_ui(input, |ui| {
                 actions.clear();
-                show(ui, &mut self.settings, &mut actions, &facts);
+                show(ui, &mut self.settings, &mut self.maker, &mut actions, &facts);
             });
             self.actions.extend(actions);
             let mut texts = Vec::new();
@@ -413,6 +444,56 @@ mod tests {
         bar.click("Undo");
         bar.click("Keep drawing to measure");
         assert!(bar.settings.speed_pressure && bar.settings.keep_drawing);
+    }
+
+    #[test]
+    fn a_brush_can_be_made() {
+        let mut bar = Bar::new();
+        bar.click("My brushes");
+        bar.click("New brush");
+        assert_eq!(bar.actions, [Action::NewBrush]);
+        let recipe = bar.settings.brush.recipe;
+        bar.shelf.push(OwnBrush { id: 9, name: "Leaf".into(), recipe, size: 20.0, opacity: 1.0 });
+        bar.click("Leaf");
+        assert_eq!(bar.actions[1..], [Action::ChooseOwn(9)]);
+        bar.settings.choose_own(&bar.shelf[0]);
+        bar.actions.clear();
+
+        bar.click("Square");
+        assert_eq!(bar.settings.brush.recipe.shape, Shape::Square);
+        bar.click("Drawn by me");
+        let Shape::Drawn(first) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
+        // Draw on it with the hand. The pad is just above its buttons.
+        let [x, y] = {
+            let texts = bar.rest();
+            let below = texts.iter().find(|(text, _)| text == "Clear").unwrap().1;
+            [below.center().x, below.top() - 40.0]
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bar.frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        bar.frame(vec![button(true)]);
+        bar.frame(vec![egui::Event::PointerMoved(egui::pos2(x + 30.0, y))]);
+        bar.frame(vec![button(false)]);
+        bar.rest();
+        let Shape::Drawn(second) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
+        let paint = |tip: brush::Tip| tip.pixels().iter().map(|&p| u64::from(p)).sum::<u64>();
+        assert!(paint(second) > paint(first) + 100_000);
+        bar.click("Clear");
+        let Shape::Drawn(third) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
+        assert_eq!(paint(third), 0);
+
+        bar.click("Make a copy");
+        bar.click("Delete");
+        assert_eq!(bar.actions, [Action::CopyBrush]);
+        bar.click("Really delete it");
+        assert_eq!(bar.actions[1..], [Action::DeleteBrush(9)]);
+        bar.click("Close");
+        assert!(!bar.settings.maker);
     }
 
     #[test]

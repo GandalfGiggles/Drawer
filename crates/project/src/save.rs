@@ -189,6 +189,7 @@ fn write_changes(
     put.execute(params!["paper", color_text(document.paper)])?;
     put.execute(params!["active_layer", document.layers.get(document.active).map(|l| l.id)])?;
     put.execute(params!["brush", desk.brush.kind.name()])?;
+    put.execute(params!["brush_own", desk.own as i64])?;
     put.execute(params!["brush_size", f64::from(desk.brush.size)])?;
     put.execute(params!["brush_opacity", f64::from(desk.brush.opacity)])?;
     put.execute(params!["brush_color", color_text(desk.brush.color)])?;
