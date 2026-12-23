@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+brush.workspace = true
 canvas.workspace = true
 png.workspace = true
 rayon.workspace = true

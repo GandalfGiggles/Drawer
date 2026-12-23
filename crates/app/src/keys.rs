@@ -39,7 +39,12 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
         return None;
     }
     // Where these signs are hard to type, the keys at the same place work too.
+    if let Some(kind) = "1234".find(letter.as_str()).filter(|_| letter.len() == 1) {
+        return Some(Action::Choose(brush::Kind::ALL[kind]));
+    }
     match (letter.as_str(), code) {
+        ("e", _) => Some(Action::Eraser),
+        ("b", _) => Some(Action::Brush),
         ("[", _) | (_, Some(KeyCode::BracketLeft)) => Some(Action::Smaller),
         ("]", _) | (_, Some(KeyCode::BracketRight)) => Some(Action::Bigger),
         _ => None,
@@ -66,6 +71,14 @@ mod tests {
         assert_eq!(press("s", command | alt), Some(Action::SaveNumbered));
         assert_eq!(press("s", ModifiersState::empty()), None);
         assert_eq!(press("[", ModifiersState::empty()), Some(Action::Smaller));
+        for (key, kind) in ["1", "2", "3", "4"].into_iter().zip(brush::Kind::ALL) {
+            assert_eq!(press(key, ModifiersState::empty()), Some(Action::Choose(kind)));
+        }
+        assert_eq!(press("", ModifiersState::empty()), None);
+        assert_eq!(press("5", ModifiersState::empty()), None);
+        assert_eq!(press("1", command), Some(Action::FullSize));
+        assert_eq!(press("e", ModifiersState::empty()), Some(Action::Eraser));
+        assert_eq!(press("b", ModifiersState::empty()), Some(Action::Brush));
         let german = action(
             &Key::Character("+".into()),
             Some(KeyCode::BracketRight),

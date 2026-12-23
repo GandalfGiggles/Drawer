@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use brush::Brush;
+use brush::{Brush, Kind};
 use canvas::Patch;
 use render::{FrameRate, FrameStats, PanelPicture};
 
@@ -141,6 +141,8 @@ pub struct PanelNews {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub brush: Brush,
+    /// Size and opacity of every other brush, first to draw, then to erase.
+    kept: [[(f32, f32); 4]; 2],
     pub frame_rate: FrameRate,
     /// Quick lines get thinner.
     pub speed_pressure: bool,
@@ -154,11 +156,28 @@ pub const BIGGEST_BRUSH: f32 = 2000.0;
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            brush: Brush { size: 12.0, color: [20, 20, 24] },
+            brush: Brush::ink(12.0, [20, 20, 24]),
+            kept: [[(12.0, 1.0), (120.0, 1.0), (60.0, 1.0), (10.0, 1.0)], [(40.0, 1.0); 4]],
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
             keep_drawing: false,
         }
+    }
+}
+
+impl Settings {
+    /// Each brush, and each as an eraser, has its own size and opacity.
+    pub fn choose(&mut self, kind: Kind, erases: bool) {
+        let now = self.brush;
+        self.kept[usize::from(now.erases)][now.kind as usize] = (now.size, now.opacity);
+        let (size, opacity) = self.kept[usize::from(erases)][kind as usize];
+        self.brush = Brush { kind, size, opacity, erases, ..now };
+    }
+
+    /// The brush that comes back after erasing.
+    pub fn drawing_brush(mut self) -> Brush {
+        self.choose(self.brush.kind, false);
+        self.brush
     }
 }
 
@@ -197,6 +216,11 @@ pub enum Question {
     /// The drawing is not saved. What would happen to it?
     Unsaved,
     NewSize([u32; 2]),
+    /// A crash left this drawing behind, so many minutes ago.
+    Recover {
+        name: String,
+        minutes: u64,
+    },
     /// Something did not work.
     Problem(String),
 }

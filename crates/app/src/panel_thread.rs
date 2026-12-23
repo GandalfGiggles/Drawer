@@ -113,6 +113,9 @@ fn run(
         if settings.brush.size != before.brush.size {
             now.brush.size = settings.brush.size;
         }
+        if settings.brush.opacity != before.brush.opacity {
+            now.brush.opacity = settings.brush.opacity;
+        }
         if settings.brush.color != before.brush.color {
             now.brush.color = settings.brush.color;
         }

@@ -4,8 +4,10 @@
 //! chip: up to 200 pixels both are as quick, and this way every computer gives the same pixels,
 //! and undo and saving have them at hand.
 
+mod build_up;
 mod ink;
 mod line;
 mod stroke;
+mod texture;
 
-pub use stroke::{Brush, Stroke};
+pub use stroke::{Brush, Kind, Stroke};

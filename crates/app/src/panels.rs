@@ -1,5 +1,6 @@
 //! The panels around the canvas.
 
+use brush::Kind;
 use egui::{Button, ComboBox, DragValue, Key, Modal, Slider, Ui};
 use render::{FrameRate, FrameStats};
 
@@ -39,7 +40,7 @@ impl Facts {
 
 pub fn show(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
     egui::Panel::top("tools").show(ui, |ui| {
-        ui.horizontal(|ui| tools(ui, settings, actions, facts));
+        ui.horizontal_wrapped(|ui| tools(ui, settings, actions, facts));
     });
     egui::Panel::bottom("status").show(ui, |ui| {
         ui.horizontal(|ui| status(ui, settings, facts));
@@ -67,10 +68,35 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     button(ui, facts.status.can_undo, "Undo", "Z", Action::Undo);
     button(ui, facts.status.can_redo, "Redo", "Shift+Z", Action::Redo);
     ui.separator();
-    ui.label("Ink brush");
+    let brush = settings.brush;
+    let mut picked = None;
+    for (number, kind) in Kind::ALL.into_iter().enumerate() {
+        let name = match kind {
+            Kind::Ink => "Ink",
+            Kind::Soft => "Soft",
+            Kind::Textured => "Textured",
+            Kind::Pencil => "Pencil",
+        };
+        let on = brush.kind == kind && !brush.erases;
+        if ui.selectable_label(on, name).on_hover_text((number + 1).to_string()).clicked() {
+            picked = Some(Action::Choose(kind));
+        }
+    }
+    if ui
+        .selectable_label(brush.erases, "Eraser")
+        .on_hover_text("E, and once more to draw again. It erases with the brush you had.")
+        .clicked()
+    {
+        picked = Some(Action::Eraser);
+    }
     ui.color_edit_button_srgb(&mut settings.brush.color).on_hover_text("Color");
     let size = Slider::new(&mut settings.brush.size, SMALLEST_BRUSH..=BIGGEST_BRUSH);
     ui.add(size.logarithmic(true).suffix(" px").max_decimals(0)).on_hover_text("Size: [ and ]");
+    let mut percent_opacity = settings.brush.opacity * 100.0;
+    let opacity = DragValue::new(&mut percent_opacity).range(1.0..=100.0).suffix("%");
+    if ui.add(opacity.max_decimals(0)).on_hover_text("Opacity: drag, or click to type").changed() {
+        settings.brush.opacity = percent_opacity / 100.0;
+    }
     ui.checkbox(&mut settings.speed_pressure, "Thinner when quick")
         .on_hover_text("Makes up pressure from the speed of the mouse, so lines get thin ends.");
     ui.separator();
@@ -79,6 +105,7 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     let degrees = facts.angle.to_degrees().rem_euclid(360.0).round() % 360.0;
     ui.label(format!("{}   {degrees:.0}\u{b0}", percent(facts.zoom)))
         .on_hover_text("Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag");
+    actions.extend(picked);
 }
 
 fn percent(zoom: f64) -> String {
@@ -184,6 +211,23 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 });
                 ui.data_mut(|data| data.insert_temp(id, size));
                 buttons(ui, &[("Create", Answer::Create(size)), ("Cancel", Answer::Cancel)]);
+            }
+            Question::Recover { name, minutes } => {
+                ui.heading("Bring your drawing back?");
+                let ago = match minutes {
+                    0 => "less than a minute ago".to_owned(),
+                    1..120 => format!("{minutes} min ago"),
+                    _ => format!("{} hours ago", minutes / 60),
+                };
+                ui.label(format!(
+                    "Drawer was not closed properly. It still has {name}, as it was {ago}."
+                ));
+                let all = [
+                    ("Restore", Answer::Restore),
+                    ("Not now", Answer::Cancel),
+                    ("Delete it", Answer::Delete),
+                ];
+                buttons(ui, &all);
             }
             Question::Problem(text) => {
                 ui.heading("That did not work");
@@ -348,6 +392,8 @@ mod tests {
             (Question::Unsaved, "Cancel", Answer::Cancel),
             (Question::NewSize([4000, 3000]), "Create", Answer::Create([4000, 3000])),
             (Question::Problem("Oh.".to_owned()), "OK", Answer::Cancel),
+            (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Restore", Answer::Restore),
+            (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Delete it", Answer::Delete),
         ] {
             let mut bar = Bar::new();
             bar.question = Some(question);
@@ -365,6 +411,17 @@ mod tests {
             }
             assert_eq!(bar.actions, [Action::Answer(answer)], "{text}");
         }
+    }
+
+    #[test]
+    fn brushes_can_be_chosen() {
+        let mut bar = Bar::new();
+        for text in ["Ink", "Soft", "Textured", "Pencil", "Eraser"] {
+            bar.click(text);
+        }
+        let mut wanted: Vec<_> = Kind::ALL.into_iter().map(Action::Choose).collect();
+        wanted.push(Action::Eraser);
+        assert_eq!(bar.actions, wanted);
     }
 
     #[test]

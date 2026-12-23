@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use brush::{Brush, Kind};
 use canvas::{Document, MAX_SIDE, View};
 use input::{SpeedPressure, StrokePoint};
 use project::Desk;
@@ -48,6 +49,19 @@ pub enum Message {
     SaveTo(Option<PathBuf>),
     OpenFrom(Option<PathBuf>),
     FirstPicture,
+    /// Time for an autosave.
+    Tick,
+    /// How an autosave went.
+    Recovered(Result<(), String>),
+    /// A crash left a drawing behind.
+    Found {
+        name: String,
+        minutes: u64,
+    },
+    Restored {
+        original: Option<PathBuf>,
+        result: Result<(Box<Document>, Desk), String>,
+    },
     /// A test moves the hand.
     Hand(Hand, Instant),
     /// Drawer can't go on, or a test is over.
@@ -77,6 +91,10 @@ pub enum Action {
     ZoomOut,
     Smaller,
     Bigger,
+    Choose(Kind),
+    /// Erases, or draws again.
+    Eraser,
+    Brush,
     Answer(Answer),
 }
 
@@ -85,6 +103,8 @@ pub enum Answer {
     Save,
     DontSave,
     Cancel,
+    Restore,
+    Delete,
     Create([u32; 2]),
 }
 
@@ -147,6 +167,8 @@ pub struct Studio {
     /// The state of the drawing that is in the file.
     saved_state: u64,
     saving: bool,
+    /// The state of the drawing that is in the recovery file.
+    autosaved: Option<u64>,
     then: Option<Then>,
     wishes: VecDeque<Wish>,
 }
@@ -155,7 +177,7 @@ impl Studio {
     pub fn new(shared: Arc<Shared>, tell: &Tell, max_side: u32, options: &Options) -> Self {
         let (painter, first) =
             painter::start(Arc::clone(&shared), Arc::clone(tell), options.threads);
-        let (files, second) = files::start(Arc::clone(tell));
+        let (files, second) = files::start(Arc::clone(tell), options.recovery.clone());
         let mut studio = Self {
             shared,
             painter,
@@ -171,6 +193,7 @@ impl Studio {
             touched: false,
             saved_state: 0,
             saving: false,
+            autosaved: None,
             then: None,
             wishes: VecDeque::new(),
         };
@@ -283,8 +306,8 @@ impl Studio {
             let pressure = speed.as_ref().map(SpeedPressure::pressure);
             let view = show.motion.view();
             let point = stroke_point(&view, place, show.window(), at, self.begun, pressure);
-            let (brush, scale) = (settings.brush, (1.0 / view.zoom) as f32);
-            let _ = self.painter.send(Job::Down { brush, point, scale, at });
+            let brush = settings.brush;
+            let _ = self.painter.send(Job::Down { brush, point, at });
             self.hold = Hold::Drawing(speed);
             return true;
         }
@@ -361,6 +384,9 @@ impl Studio {
             }
             Action::Smaller => self.resize_brush(1.0 / 1.15),
             Action::Bigger => self.resize_brush(1.15),
+            Action::Choose(kind) => self.choose(|_| (kind, false)),
+            Action::Eraser => self.choose(|now| (now.kind, !now.erases)),
+            Action::Brush => self.choose(|now| (now.kind, false)),
             Action::Answer(answer) => self.answer(answer),
         }
     }
@@ -427,7 +453,47 @@ impl Studio {
         let _ = self.painter.send(Job::Copy(Box::new(with_copy)));
     }
 
+    fn choose(&mut self, what: impl Fn(Brush) -> (Kind, bool)) {
+        let mut settings = lock(&self.shared.settings);
+        let (kind, erases) = what(settings.brush);
+        settings.choose(kind, erases);
+        drop(settings);
+        self.shared.bell.ring(Rung::Once);
+        self.shared.refresh_panels();
+    }
+
     // Files
+
+    /// Puts unsaved work into the recovery file, if it is not there yet.
+    pub fn autosave(&mut self) {
+        if !self.is_unsaved() {
+            return self.clear_recovery();
+        }
+        let state = lock(&self.shared.status).state;
+        if self.autosaved != Some(state) {
+            self.autosaved = Some(state);
+            let (files, desk, original) = (self.files.clone(), self.desk(), self.path.clone());
+            self.copy(move |document, _| {
+                let _ = files.send(FileJob::Recover { document, desk, original });
+            });
+        }
+    }
+
+    fn clear_recovery(&mut self) {
+        if self.autosaved.take().is_some() {
+            let files = self.files.clone();
+            // Through the painter, so that it can't overtake an autosave.
+            self.copy(move |_, _| drop(files.send(FileJob::ClearRecovery)));
+        }
+    }
+
+    /// Drawer has to stop although nobody asked for it. The next one offers the drawing again.
+    pub fn rescue(&mut self) {
+        if self.is_unsaved() {
+            self.autosave();
+            let _ = self.files.send(FileJob::KeepRecovery);
+        }
+    }
 
     fn ask(&mut self, question: Option<Question>) {
         lock(&self.shared.status).question = question;
@@ -471,6 +537,12 @@ impl Studio {
                 }
             }
             Answer::Cancel => self.then = None,
+            Answer::Restore => {
+                let _ = self.files.send(FileJob::Restore { desk: self.desk() });
+            }
+            Answer::Delete => {
+                let _ = self.files.send(FileJob::DeleteOrphan);
+            }
             Answer::Create([width, height]) => {
                 let most = self.max_side;
                 match Document::new(width, height) {
@@ -516,11 +588,11 @@ impl Studio {
     }
 
     fn desk(&self) -> Desk {
-        let brush = lock(&self.shared.settings).brush;
+        let brush = lock(&self.shared.settings).drawing_brush();
         let show = lock(&self.shared.show);
         // A drawing that fills the window should fill any other window too.
         let view = (!show.fitted).then(|| show.motion.view());
-        Desk { view, brush_size: brush.size, brush_color: brush.color }
+        Desk { view, brush }
     }
 
     /// Another drawing takes the place of this one.
@@ -538,9 +610,11 @@ impl Studio {
         drop(show);
         if let Some(desk) = desk {
             let mut settings = lock(&self.shared.settings);
-            settings.brush.size = desk.brush_size.clamp(SMALLEST_BRUSH, BIGGEST_BRUSH);
-            settings.brush.color = desk.brush_color;
+            settings.choose(desk.brush.kind, false);
+            let size = desk.brush.size.clamp(SMALLEST_BRUSH, BIGGEST_BRUSH);
+            settings.brush = Brush { size, ..desk.brush };
         }
+        self.clear_recovery();
         self.path = None;
         self.saved_state = 0;
         self.then = None;
@@ -558,6 +632,7 @@ impl Studio {
                     Ok(()) => {
                         self.path = Some(path);
                         self.saved_state = state;
+                        self.clear_recovery();
                         self.shared.note("Saved");
                         if let Some(then) = self.then.take() {
                             // Something could have been drawn in the meantime.
@@ -616,6 +691,31 @@ impl Studio {
                     self.act(action);
                 }
             }
+            Message::Tick => self.autosave(),
+            Message::Recovered(Ok(())) => {}
+            Message::Recovered(Err(problem)) => {
+                self.autosaved = None;
+                self.shared.note(format!("Autosave does not work: {problem}"));
+            }
+            // If somebody draws already, it is offered at the next start.
+            Message::Found { name, minutes } => {
+                if !self.is_unsaved() {
+                    self.ask(Some(Question::Recover { name, minutes }));
+                }
+            }
+            Message::Restored { original, result } => match result {
+                Ok((document, desk)) => {
+                    self.start(document, Some(desk));
+                    self.path = original;
+                    // It is in no file of the user yet.
+                    (self.touched, self.saved_state) = (true, u64::MAX);
+                    self.autosave();
+                    self.shared.refresh_panels();
+                }
+                Err(problem) => {
+                    self.ask(Some(Question::Problem(format!("It can't be restored: {problem}."))));
+                }
+            },
             Message::Changed | Message::FirstPicture | Message::Stop(_) => {}
         }
     }

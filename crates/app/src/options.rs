@@ -22,6 +22,9 @@ pub struct Options {
     /// Without a window: draws a small picture and writes what the window would show.
     pub demo: Option<PathBuf>,
     pub brush: Option<f32>,
+    pub kind: brush::Kind,
+    /// Where autosave puts its files. `None`: no autosave.
+    pub recovery: Option<PathBuf>,
     /// Threads that paint, such as 2 to see how a weaker computer does.
     pub threads: Option<usize>,
     pub canvas: [u32; 2],
@@ -37,6 +40,8 @@ impl Default for Options {
             no_window: None,
             demo: None,
             brush: None,
+            kind: brush::Kind::Ink,
+            recovery: None,
             threads: None,
             canvas: [4000, 4000],
         }
@@ -63,6 +68,10 @@ impl Options {
                 "--no-window" => options.no_window = Some(size(name, &value()?)?),
                 "--demo" => options.demo = Some(value()?.into()),
                 "--brush" => options.brush = Some(number(name, &value()?, 1.0, 2000.0)?),
+                "--kind" => {
+                    let kind = value()?.to_str().and_then(brush::Kind::from_name);
+                    options.kind = kind.ok_or("--kind needs ink, soft, textured or pencil")?;
+                }
                 "--threads" => options.threads = Some(number(name, &value()?, 1, 16)?),
                 "--canvas" => options.canvas = size(name, &value()?)?,
                 _ if name.starts_with("--") => return Err(format!("don't know {name}")),
@@ -130,6 +139,7 @@ mod tests {
             &["--no"],
             &["--brush", "NaN"],
             &["--threads", "0"],
+            &["--kind", "oil"],
             &["--canvas", "100"],
             &["--canvas", "0x5"],
         ] {

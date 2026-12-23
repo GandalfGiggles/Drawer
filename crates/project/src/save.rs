@@ -188,8 +188,12 @@ fn write_changes(
     put.execute(params!["height", document.height()])?;
     put.execute(params!["paper", color_text(document.paper)])?;
     put.execute(params!["active_layer", document.layers.get(document.active).map(|l| l.id)])?;
-    put.execute(params!["brush_size", f64::from(desk.brush_size)])?;
-    put.execute(params!["brush_color", color_text(desk.brush_color)])?;
+    put.execute(params!["brush", desk.brush.kind.name()])?;
+    put.execute(params!["brush_size", f64::from(desk.brush.size)])?;
+    put.execute(params!["brush_opacity", f64::from(desk.brush.opacity)])?;
+    put.execute(params!["brush_color", color_text(desk.brush.color)])?;
+    // The last save could have had one, and this one has none.
+    file.execute("DELETE FROM info WHERE name GLOB 'view_*'", [])?;
     if let Some(view) = desk.view {
         put.execute(params!["view_x", view.middle[0]])?;
         put.execute(params!["view_y", view.middle[1]])?;

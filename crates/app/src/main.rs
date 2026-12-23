@@ -13,6 +13,7 @@ mod painter;
 mod panel_thread;
 mod panels;
 mod platform;
+mod recovery;
 mod robot;
 mod shared;
 mod speed_test;

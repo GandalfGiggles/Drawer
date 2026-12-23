@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use canvas::Document;
 use project::{Desk, EXTENSION, Saved};
 
+use crate::recovery::Recovery;
 use crate::studio::{Alarm, Message, Tell};
 
 pub enum FileJob {
@@ -28,18 +29,46 @@ pub enum FileJob {
     },
     /// A new drawing has no file yet.
     Forget,
+    /// Autosave. `original` is the file of the user.
+    Recover {
+        document: Document,
+        desk: Desk,
+        original: Option<PathBuf>,
+    },
+    /// Nothing is unsaved any more.
+    ClearRecovery,
+    /// Drawer has to stop, but not because the user wanted to.
+    KeepRecovery,
+    /// Opens what a crash left behind.
+    Restore {
+        desk: Desk,
+    },
+    DeleteOrphan,
 }
 
-pub fn start(tell: Tell) -> (Sender<FileJob>, JoinHandle<()>) {
+pub fn start(tell: Tell, folder: Option<PathBuf>) -> (Sender<FileJob>, JoinHandle<()>) {
     let (sender, jobs) = channel();
     let thread = std::thread::Builder::new().name("files".to_owned());
-    let thread = thread.spawn(move || work(&jobs, &tell)).expect("threads can be started");
+    let thread = thread
+        .spawn(move || work(&jobs, &tell, folder.as_deref()))
+        .expect("threads can be started");
     (sender, thread)
 }
 
-fn work(jobs: &Receiver<FileJob>, tell: &Tell) {
+fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
     let _alarm = Alarm::new(tell, "files");
     let mut last: Option<Saved> = None;
+    let (mut recovery, mut orphan) = match folder.map(Recovery::start).transpose() {
+        Ok(found) => found.map_or((None, None), |(recovery, orphan)| (Some(recovery), orphan)),
+        Err(problem) => {
+            tell(Message::Recovered(Err(problem.to_string())));
+            (None, None)
+        }
+    };
+    if let Some(orphan) = &orphan {
+        tell(Message::Found { name: orphan.name(), minutes: orphan.age.as_secs() / 60 });
+    }
+    let (mut restored, mut keep) = (false, false);
     // Ends when the window is gone, but not before everything is written.
     for job in jobs {
         match job {
@@ -63,7 +92,38 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell) {
                 tell(Message::Opened { path, result });
             }
             FileJob::Forget => last = None,
+            FileJob::Recover { document, desk, original } => {
+                let Some(recovery) = &mut recovery else { continue };
+                let result = recovery.save(&document, &desk, original.as_deref());
+                // Only now is the restored drawing safe in a file of this Drawer.
+                if result.is_ok()
+                    && std::mem::take(&mut restored)
+                    && let Some(orphan) = orphan.take()
+                {
+                    orphan.delete();
+                }
+                tell(Message::Recovered(result));
+            }
+            FileJob::ClearRecovery => recovery.iter_mut().for_each(Recovery::clear),
+            FileJob::KeepRecovery => keep = true,
+            FileJob::Restore { desk } => {
+                let Some(orphan) = &orphan else { continue };
+                let opened = project::open(&orphan.drawing, desk);
+                let result = opened.map_err(|problem| problem.to_string());
+                let result = result.map(|opened| (Box::new(opened.document), opened.desk));
+                restored = result.is_ok();
+                last = None;
+                tell(Message::Restored { original: orphan.original.clone(), result });
+            }
+            FileJob::DeleteOrphan => {
+                if let Some(orphan) = orphan.take() {
+                    orphan.delete();
+                }
+            }
         }
+    }
+    if let Some(recovery) = recovery.filter(|_| !keep) {
+        recovery.finish();
     }
 }
 

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use brush::{Brush, Kind};
 use canvas::{Document, Tile, View, unpack};
 use rayon::prelude::*;
 use rusqlite::types::FromSql;
@@ -151,9 +152,14 @@ fn read_desk(file: &Connection, usual: Desk) -> Result<Desk, OpenError> {
     };
     let size = number("brush_size", 0.1, 5000.0)?.map(|size| size as f32);
     let color = info::<String>(file, "brush_color")?.and_then(|text| read_color(&text));
-    Ok(Desk {
-        view,
-        brush_size: size.unwrap_or(usual.brush_size),
-        brush_color: color.unwrap_or(usual.brush_color),
-    })
+    let kind = info::<String>(file, "brush")?.and_then(|name| Kind::from_name(&name));
+    let opacity = number("brush_opacity", 0.0, 1.0)?.map(|opacity| opacity as f32);
+    let brush = Brush {
+        kind: kind.unwrap_or(usual.brush.kind),
+        size: size.unwrap_or(usual.brush.size),
+        opacity: opacity.unwrap_or(usual.brush.opacity),
+        color: color.unwrap_or(usual.brush.color),
+        erases: false,
+    };
+    Ok(Desk { view, brush })
 }

@@ -246,8 +246,7 @@ mod tests {
         let folder = Folder::new("reopen");
         let file = folder.0.join("My first cat \u{1f408}.drawer");
         let mut drawer = start([1700, 1600]);
-        lock(&drawer.crew.shared().settings).brush =
-            brush::Brush { size: 37.0, color: [200, 30, 90] };
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(37.0, [200, 30, 90]);
         lock(&drawer.crew.shared().settings).speed_pressure = true;
         scribble(&mut drawer, 12);
         act(&mut drawer, Action::ZoomIn);
@@ -297,8 +296,7 @@ mod tests {
     #[test]
     fn ink_lands_under_the_pointer() {
         let mut drawer = start([3000, 2000]);
-        lock(&drawer.crew.shared().settings).brush =
-            brush::Brush { size: 40.0, color: [0, 90, 180] };
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(40.0, [0, 90, 180]);
         let window = [410.0, 333.0];
         drawer.hand(Hand::Move(window));
         drawer.crew.studio.held.shift = true;
@@ -350,7 +348,7 @@ mod tests {
         drawer.document().unwrap();
         assert!(!drawer.crew.studio.is_unsaved());
         drawer.crew.stop();
-        let desk = project::Desk { view: None, brush_size: 1.0, brush_color: [0; 3] };
+        let desk = project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]) };
         assert!(same(&wanted, &project::open(&file, desk).unwrap().document));
     }
 
@@ -551,6 +549,200 @@ mod tests {
         drawer.crew.stop();
     }
 
+    fn with_recovery(folder: &Folder) -> Options {
+        let recovery = Some(folder.0.join("recovery"));
+        Options { canvas: [1700, 1600], recovery, ..Default::default() }
+    }
+
+    fn autosave(drawer: &mut Headless) {
+        drawer.document().unwrap();
+        drawer.crew.studio.autosave();
+        let done = drawer.wait_for(|m| matches!(m, Message::Recovered(_))).unwrap();
+        assert!(matches!(done, Message::Recovered(Ok(()))));
+    }
+
+    fn recovery_files(folder: &Folder) -> usize {
+        std::fs::read_dir(folder.0.join("recovery")).unwrap().count()
+    }
+
+    /// Runs only as a part of the next test, which kills it.
+    #[test]
+    fn drawing_until_killed() {
+        let Some(folder) = std::env::var_os("DRAWER_TEST_CRASH") else { return };
+        let folder = Folder(folder.into());
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        scribble(&mut drawer, 2);
+        drawer.save(&folder.0.join("cat.drawer")).unwrap();
+        scribble(&mut drawer, 3);
+        autosave(&mut drawer);
+        let mut hand = scribble_more(&mut drawer);
+        autosave(&mut drawer);
+        project::save(&drawer.document().unwrap().0, &desk(), &folder.0.join("wanted"), None)
+            .unwrap();
+        std::fs::write(folder.0.join("ready"), "").unwrap();
+        loop {
+            hand += 1;
+            std::thread::sleep(Duration::from_millis(50 + hand % 2));
+        }
+    }
+
+    fn scribble_more(drawer: &mut Headless) -> u64 {
+        act(drawer, Action::Eraser);
+        drawer.line(&[[200.0, 200.0], [1500.0, 900.0]], [6000.0; 2]);
+        1
+    }
+
+    fn desk() -> project::Desk {
+        project::Desk { view: None, brush: brush::Brush::ink(1.0, [0; 3]) }
+    }
+
+    #[test]
+    fn a_crash_loses_nothing_that_was_autosaved() {
+        let folder = Folder::new("crash");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "headless::tests::drawing_until_killed"])
+            .env("DRAWER_TEST_CRASH", &folder.0)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        while !folder.0.join("ready").exists() && begun.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // While it runs, its drawing is offered to nobody.
+        let other = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        assert_eq!(question(&other), None);
+        other.crew.stop();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let file = folder.0.join("cat.drawer");
+        let saved_by_user = std::fs::read(&file).unwrap();
+
+        // Asked twice, because "Not now" must not lose it.
+        for answer in [Answer::Cancel, Answer::Restore] {
+            let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+            let begun = Instant::now();
+            while question(&drawer).is_none() {
+                assert!(begun.elapsed() < PATIENCE);
+                drawer.document().unwrap();
+            }
+            let asked = question(&drawer);
+            assert!(matches!(asked, Some(Question::Recover { name, .. }) if name == "cat"));
+            act(&mut drawer, Action::Answer(answer));
+            if answer == Answer::Cancel {
+                drawer.crew.stop();
+                continue;
+            }
+            let done = drawer.wait_for(|m| matches!(m, Message::Recovered(_))).unwrap();
+            assert!(matches!(done, Message::Recovered(Ok(()))));
+            let wanted = project::open(&folder.0.join("wanted"), desk()).unwrap().document;
+            assert!(same(&wanted, &drawer.document().unwrap().0));
+            // It belongs to the old file, but is not saved there until the user does it.
+            assert!(drawer.crew.studio.title().starts_with("\u{2022} cat"));
+            assert!(std::fs::read(&file).unwrap() == saved_by_user);
+            // The old one is gone, the own one is there.
+            assert_eq!(recovery_files(&folder), 2);
+            act(&mut drawer, Action::Save);
+            let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+            drawer.crew.studio.hear(saved);
+            assert!(!drawer.crew.studio.is_unsaved());
+            assert!(same(&wanted, &project::open(&file, desk()).unwrap().document));
+            drawer.crew.stop();
+        }
+        assert_eq!(recovery_files(&folder), 0);
+    }
+
+    #[test]
+    fn recovery_files_go_when_everything_is_safe() {
+        let folder = Folder::new("tidy");
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        drawer.document().unwrap();
+        drawer.crew.studio.autosave();
+        drawer.document().unwrap();
+        assert_eq!(recovery_files(&folder), 1); // Only the lock: nothing is unsaved.
+        scribble(&mut drawer, 1);
+        autosave(&mut drawer);
+        assert_eq!(recovery_files(&folder), 2);
+        drawer.save(&folder.0.join("a.drawer")).unwrap();
+        scribble(&mut drawer, 1);
+        // Stopping without being asked keeps it.
+        drawer.document().unwrap();
+        drawer.crew.studio.rescue();
+        drawer.crew.stop();
+        assert_eq!(recovery_files(&folder), 2);
+    }
+
+    #[test]
+    fn each_brush_keeps_its_size() {
+        let mut drawer = start([1700, 1600]);
+        let brush = |drawer: &Headless| lock(&drawer.crew.shared().settings).brush;
+        lock(&drawer.crew.shared().settings).brush.size = 33.0;
+        act(&mut drawer, Action::Eraser);
+        assert!(brush(&drawer).erases && brush(&drawer).size == 40.0);
+        lock(&drawer.crew.shared().settings).brush.size = 77.0;
+        act(&mut drawer, Action::Eraser);
+        assert!(!brush(&drawer).erases && brush(&drawer).size == 33.0);
+        act(&mut drawer, Action::Choose(brush::Kind::Pencil));
+        assert_eq!((brush(&drawer).kind, brush(&drawer).size), (brush::Kind::Pencil, 10.0));
+        act(&mut drawer, Action::Choose(brush::Kind::Ink));
+        act(&mut drawer, Action::Eraser);
+        assert_eq!(brush(&drawer).size, 77.0);
+        act(&mut drawer, Action::Brush);
+        assert!(!brush(&drawer).erases);
+        drawer.crew.stop();
+    }
+
+    /// `DRAWER_SAMPLES=file.png cargo test --release -p app -- --ignored brush_samples`
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn brush_samples() {
+        let file = std::env::var_os("DRAWER_SAMPLES").expect("the name of a file");
+        let options = Options { canvas: [1800, 1040], ..Default::default() };
+        let mut drawer = Headless::start([1920, 1200], 1.0, &options).unwrap();
+        act(&mut drawer, Action::FullSize);
+        drawer.settle().unwrap();
+        // Shaky on purpose.
+        let wave = |x: f64, y: f64, long: f64| -> Vec<[f64; 2]> {
+            let place = |i: i32| {
+                let t = f64::from(i) / 60.0;
+                let shake = f64::from(i * 7919 % 5 - 2) * 1.2;
+                [x + t * long, y + 32.0 * (t * 9.0).sin() + shake]
+            };
+            (0..=60).map(place).collect()
+        };
+        for (row, kind) in brush::Kind::ALL.into_iter().enumerate() {
+            let y = 130.0 + 200.0 * row as f64;
+            act(&mut drawer, Action::Choose(kind));
+            let sizes = [6.0, 24.0, 90.0];
+            for (column, size) in sizes.into_iter().enumerate() {
+                let color = [[30, 40, 90], [170, 50, 60], [30, 120, 90]][column];
+                {
+                    let mut settings = lock(&drawer.crew.shared().settings);
+                    (settings.brush.size, settings.brush.color) = (size, color);
+                    settings.speed_pressure = false;
+                }
+                drawer.line(&wave(60.0 + 440.0 * column as f64, y, 360.0), [900.0; 2]);
+            }
+            lock(&drawer.crew.shared().settings).speed_pressure = true;
+            drawer.line(&wave(1390.0, y, 360.0), [300.0, 4000.0]);
+        }
+        // Half opacity, then the eraser through everything.
+        act(&mut drawer, Action::Choose(brush::Kind::Ink));
+        lock(&drawer.crew.shared().settings).speed_pressure = false;
+        lock(&drawer.crew.shared().settings).brush.opacity = 0.5;
+        lock(&drawer.crew.shared().settings).brush.size = 60.0;
+        drawer.line(&wave(60.0, 930.0, 900.0), [900.0; 2]);
+        drawer.line(&[[300.0, 870.0], [700.0, 990.0]], [900.0; 2]);
+        for (x, kind) in [(780.0, brush::Kind::Ink), (1220.0, brush::Kind::Soft)] {
+            act(&mut drawer, Action::Choose(kind));
+            act(&mut drawer, Action::Eraser);
+            drawer.line(&[[x, 60.0], [x - 60.0, 1000.0]], [3000.0; 2]);
+        }
+        drawer.settle().unwrap();
+        let screen = drawer.crew.stop().unwrap();
+        write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
+    }
+
     #[test]
     fn it_rests_when_nothing_happens() {
         let mut drawer = start([1700, 1600]);
@@ -572,8 +764,7 @@ mod tests {
     fn edges_are_clean() {
         for (steps, turn) in [(0.0, 0.0), (-2.0, 0.0), (0.0, 1.0), (-7.0, 0.5), (4.0, 0.3)] {
             let mut drawer = start([1101, 803]);
-            lock(&drawer.crew.shared().settings).brush =
-                brush::Brush { size: 1000.0, color: [250, 200, 20] };
+            lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(1000.0, [250, 200, 20]);
             drawer.line(&[[0.0, 400.0], [1101.0, 400.0]], [20_000.0; 2]);
             drawer.hand(Hand::Move([430.0, 330.0]));
             drawer.crew.studio.held.shift = true;
@@ -597,8 +788,7 @@ mod tests {
     #[test]
     fn the_picture_shows_the_whole_drawing() {
         let mut drawer = start([1700, 1600]);
-        lock(&drawer.crew.shared().settings).brush =
-            brush::Brush { size: 1000.0, color: [250, 200, 20] };
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(1000.0, [250, 200, 20]);
         // Every tile, much more than one frame takes.
         for y in [200.0, 800.0, 1400.0] {
             drawer.line(&[[0.0, y], [1700.0, y]], [30_000.0; 2]);

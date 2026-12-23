@@ -24,11 +24,10 @@ const LOOK_AGAIN: Duration = Duration::from_millis(5);
 type WithCopy = Box<dyn FnOnce(Document, u64) + Send>;
 
 pub enum Job {
-    /// The button went down. `scale` is how many pixels of the canvas are one of the screen.
+    /// The button went down.
     Down {
         brush: Brush,
         point: StrokePoint,
-        scale: f32,
         at: Instant,
     },
     Move {
@@ -123,9 +122,9 @@ impl Painter {
 
     fn take(&mut self, job: Job) {
         match job {
-            Job::Down { brush, point, scale, at } => {
+            Job::Down { brush, point, at } => {
                 self.finish();
-                self.stroke = Some(Stroke::new(&self.document, brush, point, scale));
+                self.stroke = Some(Stroke::new(&self.document, brush, point));
                 self.hand = Some(at);
             }
             Job::Move { point, at } => {

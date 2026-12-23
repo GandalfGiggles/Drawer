@@ -30,12 +30,18 @@ const PIXELS_PER_STEP: f64 = 50.0;
 
 type Problem = Box<dyn Error>;
 
-pub fn run(options: Options) -> Result<(), Problem> {
+pub fn run(mut options: Options) -> Result<(), Problem> {
+    if options.speed_test.is_none() && options.recovery.is_none() {
+        options.recovery = crate::recovery::usual_folder();
+    }
     let (event_loop, fine) = platform::event_loop()?;
     let proxy = event_loop.create_proxy();
     let mut drawer = Drawer { options, proxy, fine, open: None, result: Ok(()) };
     event_loop.run_app(&mut drawer)?;
-    if let Some(open) = drawer.open {
+    if let Some(mut open) = drawer.open {
+        if drawer.result.is_err() {
+            open.crew.studio.rescue();
+        }
         open.crew.stop();
     }
     drawer.result

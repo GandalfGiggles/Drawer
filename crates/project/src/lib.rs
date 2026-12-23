@@ -1,6 +1,7 @@
 //! `.drawer` files. Each one is an SQLite database, which stays whole even if the power fails
 //! in the middle of a save.
 
+use brush::Brush;
 use canvas::View;
 
 mod error;
@@ -23,6 +24,6 @@ pub const EXTENSION: &str = "drawer";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Desk {
     pub view: Option<View>,
-    pub brush_size: f32,
-    pub brush_color: [u8; 3],
+    /// The one to draw with. It never erases.
+    pub brush: Brush,
 }

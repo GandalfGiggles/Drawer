@@ -45,7 +45,7 @@ fn sky(y: f64) -> Color {
 
 fn set(drawer: &Headless, size: f64, color: Color, thinner_when_quick: bool) {
     let mut settings = lock(&drawer.crew.shared().settings);
-    settings.brush = Brush { size: size as f32, color: color.map(|part| part.round() as u8) };
+    settings.brush = Brush::ink(size as f32, color.map(|part| part.round() as u8));
     settings.speed_pressure = thinner_when_quick;
 }
 

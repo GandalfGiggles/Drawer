@@ -62,11 +62,12 @@ fast! {
 
 fast! {
     /// Puts a colour over old pixels, as much as `cover` says. Every colour is from 0 to 255.
-    pub fn put_over(new: &mut [u32], old: &[u32], cover: &[f32], color: [f32; 3]) {
+    pub fn put_over(new: &mut [u32], old: &[u32], cover: &[f32], opacity: f32, color: [f32; 3]) {
         let part = |pixel: u32, at: u32| ((pixel >> at) & 255) as i32 as f32;
         // Rounds a number from 0 to 255: adding this much leaves no room for fractions.
         let round = |value: f32| (value + 8_388_608.0).to_bits() & 255;
         for ((new, &old), &cover) in new.iter_mut().zip(old).zip(cover) {
+            let cover = cover * opacity;
             let old_alpha = part(old, 24) * (1.0 / 255.0);
             let alpha = cover + old_alpha * (1.0 - cover);
             let much = cover / alpha.max(1e-9);
@@ -75,6 +76,18 @@ fast! {
                 | round(g + (color[1] - g) * much) << 8
                 | round(b + (color[2] - b) * much) << 16
                 | round(alpha * 255.0) << 24;
+        }
+    }
+}
+
+fast! {
+    /// Takes old pixels away, as much as `cover` says. Below is the paper again.
+    pub fn take_away(new: &mut [u32], old: &[u32], cover: &[f32], opacity: f32) {
+        for ((new, &old), &cover) in new.iter_mut().zip(old).zip(cover) {
+            let left = (old >> 24) as i32 as f32 * (1.0 - cover * opacity);
+            let alpha = (left + 8_388_608.0).to_bits() & 255;
+            // An empty pixel has no color either.
+            *new = if alpha == 0 { 0 } else { alpha << 24 | old & 0x00ff_ffff };
         }
     }
 }
@@ -88,7 +101,7 @@ mod tests {
 
     fn over(old: [u8; 4], cover: f32, color: [f32; 3]) -> [u8; 4] {
         let mut new = [0];
-        put_over(&mut new, &[pixel(old)], &[cover], color);
+        put_over(&mut new, &[pixel(old)], &[cover], 1.0, color);
         pixel_parts(new[0])
     }
 
@@ -96,7 +109,7 @@ mod tests {
     fn a_mark_covers_its_area() {
         for radius in [0.2, 0.5, 0.8, 3.0, 20.5, 55.0] {
             let mut cover = vec![0.0; TILE * TILE];
-            let mark = Mark { x: 60.3, y: 64.9, radius };
+            let mark = Mark { x: 60.3, y: 64.9, radius, flow: 1.0, turn: [1.0, 0.0] };
             cover_with_ink(&mut cover, &mark, ALL);
             let area: f32 = cover.iter().sum();
             let wanted = std::f32::consts::PI * radius * radius;
@@ -110,7 +123,8 @@ mod tests {
     fn only_the_part_is_touched() {
         let mut cover = vec![0.0; TILE * TILE];
         let part = Part { left: 10, top: 20, right: 30, bottom: 25 };
-        cover_with_ink(&mut cover, &Mark { x: 20.0, y: 22.0, radius: 50.0 }, part);
+        let mark = Mark { x: 20.0, y: 22.0, radius: 50.0, flow: 1.0, turn: [1.0, 0.0] };
+        cover_with_ink(&mut cover, &mark, part);
         assert_eq!(cover.iter().sum::<f32>(), 100.0);
         assert_eq!((cover[20 * TILE + 10], cover[24 * TILE + 29]), (1.0, 1.0));
     }
@@ -126,5 +140,18 @@ mod tests {
         assert_eq!(over([255, 255, 0, 128], 0.5, blue), [85, 85, 170, 192]);
         // An empty pixel stays empty.
         assert_eq!(over([0, 0, 0, 0], 0.0, blue), [0; 4]);
+    }
+
+    #[test]
+    fn erasing_leaves_the_color_but_no_dirt() {
+        let erase = |old: [u8; 4], cover: f32, opacity: f32| {
+            let mut new = [0];
+            take_away(&mut new, &[pixel(old)], &[cover], opacity);
+            pixel_parts(new[0])
+        };
+        assert_eq!(erase([10, 20, 30, 200], 0.0, 1.0), [10, 20, 30, 200]);
+        assert_eq!(erase([10, 20, 30, 200], 0.5, 1.0), [10, 20, 30, 100]);
+        assert_eq!(erase([10, 20, 30, 200], 1.0, 0.5), [10, 20, 30, 100]);
+        assert_eq!(erase([10, 20, 30, 200], 1.0, 1.0), [0; 4]);
     }
 }

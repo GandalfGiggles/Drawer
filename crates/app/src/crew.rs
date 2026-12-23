@@ -1,7 +1,9 @@
 //! All threads together, with or without a window.
 
 use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use render::Screen;
 
@@ -9,14 +11,30 @@ use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
 use crate::shared::{Rung, Shared, lock};
 use crate::speed_test::SpeedTest;
-use crate::studio::{Studio, Tell};
+use crate::studio::{Message, Studio, Tell};
 use crate::{display, robot};
+
+/// At most so much work is lost in a crash.
+const AUTOSAVE: Duration = Duration::from_secs(15);
 
 pub struct Crew {
     pub studio: Studio,
     display: JoinHandle<Screen>,
     panels: JoinHandle<()>,
     robot: Option<robot::Robot>,
+    /// Stops when it is dropped.
+    _clock: Option<Sender<()>>,
+}
+
+/// Says regularly that it is time for an autosave.
+fn start_clock(tell: Tell) -> Sender<()> {
+    let (sender, stop) = channel::<()>();
+    std::thread::spawn(move || {
+        while stop.recv_timeout(AUTOSAVE) == Err(RecvTimeoutError::Timeout) {
+            tell(Message::Tick);
+        }
+    });
+    sender
 }
 
 impl Crew {
@@ -34,6 +52,7 @@ impl Crew {
         {
             let mut settings = lock(&shared.settings);
             settings.frame_rate = options.frame_rate;
+            settings.choose(options.kind, false);
             settings.brush.size = options.brush.unwrap_or(settings.brush.size);
         }
         let mut studio = Studio::new(Arc::clone(&shared), tell, screen.max_side(), options);
@@ -44,7 +63,8 @@ impl Crew {
         let robot = test.is_some().then(|| robot::Robot::start(&shared, tell));
         let panels = panel_thread::start(Arc::clone(&shared), Arc::clone(tell), context, first);
         let display = display::start(screen, shared, Arc::clone(tell), test, has_window);
-        Self { studio, display, panels, robot }
+        let clock = options.recovery.is_some().then(|| start_clock(Arc::clone(tell)));
+        Self { studio, display, panels, robot, _clock: clock }
     }
 
     pub fn shared(&self) -> &Arc<Shared> {

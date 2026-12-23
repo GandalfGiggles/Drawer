@@ -8,32 +8,105 @@ use canvas::{Change, Document, Patch, TILE, Tile};
 use input::StrokePoint;
 use rayon::prelude::*;
 
-use crate::ink::{Part, cover_with_ink, put_over};
+use crate::build_up::{cover_softly, cover_with_bristles, cover_with_pencil};
+use crate::ink::{Part, cover_with_ink, put_over, take_away};
 use crate::line::{Line, Mark};
+use crate::texture::{bristles, fine_paper, rough_paper};
 
 /// How far the edge between two marks may be from a perfect line, in pixels.
 const EDGE_ERROR: f32 = 0.05;
 /// How wide the lightest touch is, compared with full pressure.
 const LEAST_WIDTH: f32 = 0.05;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Brush {
-    /// The width of a line at full pressure, in pixels of the canvas.
-    pub size: f32,
-    /// Red, green, blue.
-    pub color: [u8; 3],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A hard edge, the same everywhere.
+    Ink,
+    /// Fades towards the edge and builds up.
+    Soft,
+    /// Bristles over rough paper.
+    Textured,
+    /// Graphite on fine paper.
+    Pencil,
 }
 
-impl Brush {
-    fn mark(&self, point: &StrokePoint) -> Mark {
-        let width = LEAST_WIDTH + (1.0 - LEAST_WIDTH) * point.pressure.clamp(0.0, 1.0);
-        Mark { x: point.x, y: point.y, radius: self.size * width / 2.0 }
+impl Kind {
+    pub const ALL: [Self; 4] = [Self::Ink, Self::Soft, Self::Textured, Self::Pencil];
+
+    /// The name in files. Never change one: old files have them.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ink => "ink",
+            Self::Soft => "soft",
+            Self::Textured => "textured",
+            Self::Pencil => "pencil",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 }
 
-/// How far apart marks can be while the edge still looks like one line.
-fn spacing(mark: &Mark) -> f32 {
-    (8.0 * mark.radius * EDGE_ERROR).sqrt().max(0.5)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Brush {
+    pub kind: Kind,
+    /// The width of a line at full pressure, in pixels of the canvas.
+    pub size: f32,
+    /// Of the whole stroke, from 0 to 1. Crossing it once more makes it no stronger.
+    pub opacity: f32,
+    /// Red, green, blue.
+    pub color: [u8; 3],
+    /// Takes paint away instead of leaving some.
+    pub erases: bool,
+}
+
+impl Brush {
+    pub const fn ink(size: f32, color: [u8; 3]) -> Self {
+        Self { kind: Kind::Ink, size, opacity: 1.0, color, erases: false }
+    }
+
+    /// `number` counts the marks of a stroke.
+    fn mark(&self, point: &StrokePoint, number: u32) -> Mark {
+        let pressure = point.pressure.clamp(0.0, 1.0);
+        // A pencil gets lighter rather than thinner.
+        let least = if self.kind == Kind::Pencil { 0.6 } else { LEAST_WIDTH };
+        let width = least + (1.0 - least) * pressure;
+        let flow = match self.kind {
+            Kind::Ink => 1.0,
+            Kind::Soft => 0.05 + 0.35 * pressure,
+            Kind::Textured => 0.7 + 0.3 * pressure,
+            Kind::Pencil => 0.2 + 0.7 * pressure,
+        };
+        let turn = if self.kind == Kind::Textured { some_turn(number) } else { [1.0, 0.0] };
+        Mark { x: point.x, y: point.y, radius: self.size * width / 2.0, flow, turn }
+    }
+
+    /// How far it is to the next mark.
+    fn spacing(&self, mark: &Mark) -> f32 {
+        match self.kind {
+            // As far as possible while the edge still looks like one line.
+            Kind::Ink => (8.0 * mark.radius * EDGE_ERROR).sqrt().max(0.5),
+            Kind::Soft => (mark.radius * 0.16).max(0.5),
+            Kind::Textured => (mark.radius * 0.24).max(1.0),
+            Kind::Pencil => (mark.radius * 0.3).max(0.5),
+        }
+    }
+}
+
+/// Each mark is turned differently, so nobody sees that the bristles are always the same ones.
+/// Without sine and cosine, which are not the same on every computer.
+fn some_turn(number: u32) -> [f32; 2] {
+    let mixed = (number ^ 0x5bd1_e995).wrapping_mul(0x9e37_79b1);
+    let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x85eb_ca77);
+    let t = (mixed >> 12) as f32 / (1u32 << 20) as f32;
+    let [cos, sin] = [1.0 - t * t, 2.0 * t].map(|side| side / (1.0 + t * t));
+    match mixed & 3 {
+        0 => [cos, sin],
+        1 => [-sin, cos],
+        2 => [-cos, -sin],
+        _ => [sin, -cos],
+    }
 }
 
 /// What a stroke did to one tile. The covering of the whole stroke is kept, not only the pixels,
@@ -51,27 +124,28 @@ pub struct Stroke {
     layer: u32,
     brush: Brush,
     line: Line,
+    /// How many marks there were.
+    count: u32,
     /// Not drawn yet.
     marks: Vec<Mark>,
     tiles: HashMap<usize, Under>,
 }
 
 impl Stroke {
-    /// `scale` is how many pixels of the canvas are one pixel of the screen.
-    pub fn new(document: &Document, brush: Brush, first: StrokePoint, scale: f32) -> Self {
-        let mut marks = Vec::new();
-        let line = Line::new(first, scale, &mut tip(brush, &mut marks));
+    pub fn new(document: &Document, brush: Brush, first: StrokePoint) -> Self {
+        let (mut marks, mut count) = (Vec::new(), 0);
+        let line = Line::new(first, &mut tip(brush, &mut marks, &mut count));
         let layer = document.layers[document.active].id;
-        Self { layer, brush, line, marks, tiles: HashMap::new() }
+        Self { layer, brush, line, count, marks, tiles: HashMap::new() }
     }
 
     pub fn add(&mut self, point: StrokePoint) {
-        self.line.add(point, &mut tip(self.brush, &mut self.marks));
+        self.line.add(point, &mut tip(self.brush, &mut self.marks, &mut self.count));
     }
 
     /// The button went up. Has to be drawn once more after this.
     pub fn finish(&mut self) {
-        self.line.finish(&mut tip(self.brush, &mut self.marks));
+        self.line.finish(&mut tip(self.brush, &mut self.marks, &mut self.count));
     }
 
     /// Draws everything that was added since the last time. Returns the changed tiles.
@@ -91,6 +165,8 @@ impl Stroke {
                 rows.flat_map(move |row| columns.clone().map(move |column| (column, row)))
             })
             .filter_map(|(column, row)| tiles.index(column, row))
+            // Where nothing is, nothing can be erased.
+            .filter(|&index| !self.brush.erases || tiles.get(index).is_some())
             .collect();
         // Taken out of the layer, so that each tile can be drawn on by itself.
         let mut work: Vec<Under> = touched
@@ -108,13 +184,13 @@ impl Stroke {
             })
             .collect();
 
-        let color = self.brush.color.map(f32::from);
+        let brush = self.brush;
         let across = tiles.across();
         let patches: Vec<_> = work
             .par_iter_mut()
             .filter_map(|under| {
                 let place = (under.index % across, under.index / across);
-                draw_tile(under, &marks, place, size, color).map(|patch| (under.index, patch))
+                draw_tile(under, &marks, place, size, &brush).map(|patch| (under.index, patch))
             })
             .collect();
         for mut under in work {
@@ -145,17 +221,18 @@ impl Stroke {
     }
 }
 
-fn tip(brush: Brush, marks: &mut Vec<Mark>) -> impl FnMut(&StrokePoint) -> f32 {
+fn tip(brush: Brush, marks: &mut Vec<Mark>, count: &mut u32) -> impl FnMut(&StrokePoint) -> f32 {
     move |point| {
-        let mark = brush.mark(point);
+        let mark = brush.mark(point, *count);
+        *count = count.wrapping_add(1);
         marks.push(mark);
-        spacing(&mark)
+        brush.spacing(&mark)
     }
 }
 
 /// How far a mark can reach, with its soft edge.
 fn reach(radius: f32) -> f32 {
-    radius.max(0.5) + 0.5
+    radius.max(1.0) + 0.5
 }
 
 /// The columns, or the rows, of tiles that a mark can reach.
@@ -186,7 +263,7 @@ fn draw_tile(
     marks: &[Mark],
     (column, row): (usize, usize),
     size: [usize; 2],
-    color: [f32; 3],
+    brush: &Brush,
 ) -> Option<Patch> {
     if under.solid {
         return None;
@@ -196,7 +273,17 @@ fn draw_tile(
         let part = part_under(mark, column, row, size);
         if !part.is_empty() {
             let (x, y) = (mark.x - (column * TILE) as f32, mark.y - (row * TILE) as f32);
-            cover_with_ink(&mut under.cover, &Mark { x, y, ..*mark }, part);
+            let (cover, mark) = (&mut under.cover, Mark { x, y, ..*mark });
+            let corner = [column * TILE, row * TILE];
+            match brush.kind {
+                Kind::Ink => cover_with_ink(cover, &mark, part),
+                Kind::Soft => cover_softly(cover, &mark, part),
+                Kind::Textured => {
+                    let tip = bristles(mark.radius * 2.0);
+                    cover_with_bristles(cover, &mark, part, tip, rough_paper(), corner);
+                }
+                Kind::Pencil => cover_with_pencil(cover, &mark, part, fine_paper(), corner),
+            }
             changed = changed.with(part);
         }
     }
@@ -210,7 +297,12 @@ fn draw_tile(
     let pixels = Tile::change(under.now.get_or_insert_with(Tile::empty));
     for y in changed.top..changed.bottom {
         let row = y * TILE + changed.left..y * TILE + changed.right;
-        put_over(&mut pixels[row.clone()], &before[row.clone()], &under.cover[row], color);
+        let (new, old) = (&mut pixels[row.clone()], &before[row.clone()]);
+        if brush.erases {
+            take_away(new, old, &under.cover[row], brush.opacity);
+        } else {
+            put_over(new, old, &under.cover[row], brush.opacity, brush.color.map(f32::from));
+        }
     }
     Some(Patch::new(pixels))
 }
@@ -241,8 +333,20 @@ mod tests {
         points: &[StrokePoint],
         at_once: usize,
     ) -> Option<Change> {
-        let brush = Brush { size, color: RED };
-        let mut stroke = Stroke::new(document, brush, points[0], 1.0);
+        draw_with(document, ink(size), points, at_once)
+    }
+
+    fn ink(size: f32) -> Brush {
+        Brush::ink(size, RED)
+    }
+
+    fn draw_with(
+        document: &mut Document,
+        brush: Brush,
+        points: &[StrokePoint],
+        at_once: usize,
+    ) -> Option<Change> {
+        let mut stroke = Stroke::new(document, brush, points[0]);
         for points in points[1..].chunks(at_once) {
             points.iter().for_each(|point| stroke.add(*point));
             for (index, patch) in stroke.draw(document) {
@@ -268,15 +372,17 @@ mod tests {
 
     #[test]
     fn it_does_not_matter_how_quickly_it_is_drawn() {
-        for size in [1.5, 12.0, 150.0] {
+        for (kind, size) in
+            Kind::ALL.into_iter().flat_map(|kind| [1.5, 12.0, 150.0].map(|size| (kind, size)))
+        {
             let mut pictures = [1, 7, 1000].map(|at_once| {
                 let mut document = Document::new(600, 400).unwrap();
-                draw(&mut document, size, &wave(), at_once).unwrap();
+                draw_with(&mut document, Brush { kind, ..ink(size) }, &wave(), at_once).unwrap();
                 all_pixels(&document)
             });
             assert!(pictures[0].iter().any(|&pixel| pixel != 0));
             pictures.sort();
-            assert!(pictures[0] == pictures[2], "size {size}");
+            assert!(pictures[0] == pictures[2], "{kind:?}, size {size}");
         }
     }
 
@@ -284,12 +390,71 @@ mod tests {
     /// change the numbers. They have to be the same on Windows and on the Mac.
     #[test]
     fn strokes_look_as_they_did_before() {
-        let looks = [2.0, 24.0].map(|size| {
+        let looks = Kind::ALL.map(|kind| {
             let mut document = Document::new(600, 400).unwrap();
-            draw(&mut document, size, &wave(), 5).unwrap();
+            draw_with(&mut document, Brush { kind, ..ink(24.0) }, &wave(), 5).unwrap();
             fingerprint(&all_pixels(&document))
         });
-        assert_eq!(looks, [5549602837573139837, 5593990260849653349]);
+        let wanted = [
+            7_367_179_113_937_783_765,
+            15_909_323_381_548_723_637,
+            6_162_516_239_732_897_693,
+            8_900_804_992_820_324_445,
+        ];
+        assert_eq!(looks, wanted);
+    }
+
+    #[test]
+    fn opacity_counts_once_for_a_stroke() {
+        let there_and_back = [20.0, 380.0, 20.0].map(|x| StrokePoint::mouse(x, 50.0, 0.0));
+        let mut document = Document::new(400, 100).unwrap();
+        let brush = Brush { opacity: 0.4, ..ink(20.0) };
+        draw_with(&mut document, brush, &there_and_back, 1).unwrap();
+        let pixel = |document: &Document| pixel_parts(document.layers[0].tiles.pixel(200, 50));
+        assert_eq!(pixel(&document), [200, 30, 40, 102]);
+        // A second stroke comes on top.
+        draw_with(&mut document, brush, &there_and_back, 1).unwrap();
+        assert_eq!(pixel(&document), [200, 30, 40, 163]);
+    }
+
+    #[test]
+    fn everything_can_be_erased_and_brought_back() {
+        let mut document = Document::new(400, 300).unwrap();
+        let mut history = History::default();
+        history.push(draw(&mut document, 30.0, &wave(), 9).unwrap());
+        let before = all_pixels(&document);
+        let filled = document.layers[0].tiles.filled().count();
+        let rubber = Brush { erases: true, ..ink(700.0) };
+        let line = [StrokePoint::mouse(0.0, 150.0, 0.0), StrokePoint::mouse(400.0, 150.0, 0.0)];
+        let change = draw_with(&mut document, rubber, &line, 1).unwrap();
+        // Tiles without paint were left alone.
+        assert_eq!(change.before.len(), filled);
+        history.push(change);
+        assert!(all_pixels(&document).iter().all(|&pixel| pixel == 0));
+        // There is nothing left to erase.
+        assert!(draw_with(&mut document, rubber, &line, 1).is_none());
+        history.undo(&mut document).unwrap();
+        assert!(all_pixels(&document) == before);
+    }
+
+    #[test]
+    fn soft_fades_and_the_paper_shows_through() {
+        let line = [StrokePoint::mouse(60.0, 100.0, 0.0), StrokePoint::mouse(540.0, 100.0, 0.0)];
+        let alphas = |kind: Kind, y: usize| {
+            let mut document = Document::new(600, 200).unwrap();
+            draw_with(&mut document, Brush { kind, ..ink(80.0) }, &line, 1).unwrap();
+            let pixel = |x| pixel_parts(document.layers[0].tiles.pixel(x, y))[3];
+            (150..450).map(pixel).collect::<Vec<_>>()
+        };
+        let row = |y| alphas(Kind::Soft, y)[100];
+        assert!(row(100) > 230 && (30..200).contains(&row(76)) && row(63) < 12);
+        for kind in [Kind::Textured, Kind::Pencil] {
+            let mut middle = alphas(kind, 100);
+            middle.sort_unstable();
+            // The lightest and the darkest tenth.
+            let (light, dark) = (middle[30], middle[270]);
+            assert!(light < 150 && dark > 220, "{kind:?}: from {light} to {dark}");
+        }
     }
 
     #[test]
@@ -353,8 +518,7 @@ mod tests {
     fn a_save_in_the_middle_of_a_stroke_keeps_its_pixels() {
         let mut document = Document::new(600, 400).unwrap();
         let points = wave();
-        let brush = Brush { size: 40.0, color: RED };
-        let mut stroke = Stroke::new(&document, brush, points[0], 1.0);
+        let mut stroke = Stroke::new(&document, ink(40.0), points[0]);
         points[1..40].iter().for_each(|point| stroke.add(*point));
         stroke.draw(&mut document);
         let copy = document.clone();

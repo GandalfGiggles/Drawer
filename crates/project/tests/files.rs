@@ -4,15 +4,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use brush::{Brush, Kind};
 use canvas::{Document, TILE, Tile, TilePixels, View};
 use project::{Desk, OpenError, Saved, open, save};
 
 const DESK: Desk = Desk {
     view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5 }),
-    brush_size: 17.3,
-    brush_color: [250, 128, 3],
+    brush: Brush {
+        kind: Kind::Pencil,
+        size: 17.3,
+        opacity: 0.4,
+        color: [250, 128, 3],
+        erases: false,
+    },
 };
-const OTHER_DESK: Desk = Desk { view: None, brush_size: 5.0, brush_color: [0, 0, 0] };
+const OTHER_DESK: Desk = Desk { view: None, brush: Brush::ink(5.0, [0, 0, 0]) };
 
 /// A folder for one test, gone afterwards.
 struct Folder(PathBuf);
@@ -128,14 +134,21 @@ fn later_saves_write_only_what_changed() {
     let layer = opened.document.layers.remove(2);
     assert_eq!(layer.id, 3);
     save(&opened.document, &OTHER_DESK, &path, Some(&opened.saved)).unwrap();
-    // An old view stays if there is no new one.
-    let desk = Desk { view: DESK.view, ..OTHER_DESK };
-    check(&opened.document, &desk, &path);
+    check(&opened.document, &OTHER_DESK, &path);
 
     // Now the file is not the one from the last save any more, so everything is written.
     save(&document, &DESK, &path, Some(&saved)).unwrap();
     check(&document, &DESK, &path);
     assert_eq!(folder.files(), ["a.drawer"]);
+}
+
+#[test]
+fn a_view_that_is_gone_stays_gone() {
+    let folder = Folder::new("view");
+    let path = folder.0.join("a.drawer");
+    let saved = save(&drawing(), &DESK, &path, None).unwrap();
+    save(&drawing(), &Desk { view: None, ..DESK }, &path, Some(&saved)).unwrap();
+    assert_eq!(open(&path, OTHER_DESK).unwrap().desk.view, None);
 }
 
 #[test]
@@ -330,7 +343,9 @@ fn files_of_every_version_open() {
     let old = include_bytes!("format-1.drawer");
     let path = folder.0.join("a.drawer");
     std::fs::write(&path, old).unwrap();
-    check(&drawing(), &DESK, &path);
+    // There was only ink then. What the file does not know stays as it was.
+    let brush = Brush { size: DESK.brush.size, color: DESK.brush.color, ..OTHER_DESK.brush };
+    check(&drawing(), &Desk { brush, ..DESK }, &path);
 }
 
 #[test]
