@@ -58,22 +58,25 @@ fn work(
         let now = Instant::now();
         let repaint = run(shared, tell, context, input.take(), begun);
         input.time = None;
-        // Something happened in the meantime, or it is time to go on with an animation.
-        let mut wait = now.checked_add(repaint);
-        loop {
-            let event = match wait {
-                Some(until) => events.recv_timeout(until.saturating_duration_since(Instant::now())),
-                None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
+        // Until something happens, or it is time to go on with an animation.
+        let event = match now.checked_add(repaint) {
+            Some(until) => events.recv_timeout(until.saturating_duration_since(Instant::now())),
+            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let first = match event {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // More can come until the next picture, then all of it counts together. This sleeps
+        // because waiting for an event with a time limit is only exact to 16 ms on Windows.
+        std::thread::sleep((now + LEAST_GAP).saturating_duration_since(Instant::now()));
+        for event in first.into_iter().chain(events.try_iter()) {
             match event {
-                Ok(PanelEvent::Input(newer)) => input.append(*newer),
-                Ok(PanelEvent::Refresh) => {}
-                Ok(PanelEvent::Close) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => break,
+                PanelEvent::Input(newer) => input.append(*newer),
+                PanelEvent::Refresh => {}
+                PanelEvent::Close => return,
             }
-            // More can come until the next picture, then all of it counts together.
-            let soon = now + LEAST_GAP;
-            wait = Some(wait.map_or(soon, |until| until.min(soon)));
         }
     }
 }

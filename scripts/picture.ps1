@@ -63,6 +63,10 @@ try {
     Wait-Quietly { $drawer.HasExited } $Seconds
     $drawer.Refresh()
     if ($drawer.HasExited) { throw "Drawer closed by itself, exit code $($drawer.ExitCode)" }
+    $before = $drawer.TotalProcessorTime
+    Wait-Quietly { $drawer.HasExited } 3
+    $drawer.Refresh()
+    Write-Output ('Resting: {0:N1}% of one core, {1:N0} MB' -f (($drawer.TotalProcessorTime - $before).TotalSeconds / 3 * 100), ($drawer.WorkingSet64 / 1MB))
     $window = $drawer.MainWindowHandle
     if ($window -eq [IntPtr]::Zero) { throw 'Drawer runs, but has no window' }
     $rect = New-Object DrawerWindow+Rect

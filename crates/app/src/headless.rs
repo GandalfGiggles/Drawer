@@ -551,6 +551,22 @@ mod tests {
         drawer.crew.stop();
     }
 
+    #[test]
+    fn it_rests_when_nothing_happens() {
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 1);
+        act(&mut drawer, Action::ZoomIn);
+        drawer.settle().unwrap();
+        // The panels show the number of frames until the last one.
+        std::thread::sleep(Duration::from_millis(1500));
+        let picture = Arc::clone(&lock(&drawer.crew.shared().panels).picture);
+        std::thread::sleep(Duration::from_millis(500));
+        // Nobody made new panels, so nothing woke the display either.
+        assert!(Arc::ptr_eq(&picture, &lock(&drawer.crew.shared().panels).picture));
+        assert!(lock(&drawer.crew.shared().status).stats.is_none());
+        drawer.crew.stop();
+    }
+
     /// White from the paper must not shine through at the edges of a full drawing.
     #[test]
     fn edges_are_clean() {

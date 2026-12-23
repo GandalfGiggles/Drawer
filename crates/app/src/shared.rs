@@ -201,6 +201,9 @@ pub enum Question {
     Problem(String),
 }
 
+/// Drawer may close this much later.
+const SHORT: Duration = Duration::from_millis(60);
+
 /// Wakes the display.
 #[derive(Default)]
 pub struct Bell {
@@ -244,7 +247,34 @@ impl Bell {
 
     /// Sleeps for a while, unless Drawer closes.
     pub fn sleep(&self, time: Duration) {
+        // Listening to a bell with a time limit is only exact to 16 ms on Windows. That is much
+        // too rough between two frames. Sleeping is exact to half a millisecond.
+        if time < SHORT {
+            std::thread::sleep(time);
+            return;
+        }
         let state = lock(&self.state);
         drop(self.sound.wait_timeout_while(state, time, |state| *state != Rung::Quit));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_naps_are_exact_and_quitting_ends_long_ones() {
+        let bell = Bell::default();
+        let begun = Instant::now();
+        for _ in 0..50 {
+            bell.sleep(Duration::from_millis(3));
+        }
+        // With the rough kind of waiting it would be 780 ms. A busy PC may be a bit late.
+        let time = begun.elapsed();
+        assert!((150..450).contains(&time.as_millis()), "{time:?}");
+        bell.ring(Rung::Quit);
+        let begun = Instant::now();
+        bell.sleep(Duration::from_secs(5));
+        assert!(begun.elapsed() < Duration::from_secs(1));
     }
 }
