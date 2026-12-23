@@ -2,18 +2,19 @@
 //! tests can use Drawer as a user would.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use brush::{Brush, Kind, Recipe};
-use canvas::{Document, Join, MAX_SIDE, Placement, Tile, View};
+use canvas::{Adjust, Document, Join, MAX_SIDE, Placement, Tile, View};
 use input::{Pen, SpeedPressure, StrokePoint, feel};
 use project::{Desk, EXTENSION};
 use render::Lifted;
 
+use crate::cropping::{self, Frame};
 use crate::edit::Edit;
 use crate::files::{self, FileJob};
 use crate::options::Options;
@@ -58,6 +59,13 @@ pub enum Message {
     SaveTo(Option<PathBuf>),
     ExportTo(Option<PathBuf>),
     OpenFrom(Option<PathBuf>),
+    PlaceFrom(Option<PathBuf>),
+    /// A picture of another program, as a drawing of its own or for this one.
+    Picture {
+        path: PathBuf,
+        result: Result<Box<Document>, String>,
+        place: bool,
+    },
     FirstPicture,
     /// Time for an autosave.
     Tick,
@@ -128,6 +136,10 @@ pub enum Action {
     /// Asks how and where, or does it again in the same way.
     Export,
     ExportAgain,
+    /// Adds a picture as a layer.
+    Place,
+    /// Asks how big the drawing should become.
+    Resize,
     Answer(Answer),
 }
 
@@ -139,6 +151,7 @@ pub enum Answer {
     Restore,
     Delete,
     Create([u32; 2]),
+    Resize([u32; 2]),
     /// With the paper, or see-through where nothing is drawn.
     Export {
         paper: bool,
@@ -151,6 +164,7 @@ pub enum Wish {
     AskWhereToSave { name: String },
     AskWhereToExport { name: String },
     AskWhatToOpen,
+    AskWhatToPlace,
     Close,
 }
 
@@ -173,6 +187,8 @@ enum Hold {
     Selecting(Join),
     /// Moves what is lifted: how it was, where it is held, and where the hand began.
     Placing(Lifted, Grip, [f64; 2]),
+    /// The same for the box to crop.
+    Cropping(Frame, Grip, [f64; 2]),
     Moving,
     Turning,
 }
@@ -213,6 +229,8 @@ pub struct Studio {
     /// The button that holds it.
     button: Button,
     path: Option<PathBuf>,
+    /// The name of the picture that this drawing began with.
+    called: Option<String>,
     /// The last export: where to, and with paper.
     exported: Option<(PathBuf, bool)>,
     /// What was chosen for the export that is asked about now.
@@ -250,6 +268,7 @@ impl Studio {
             kept: Vec::new(),
             button: Button::Left,
             path: None,
+            called: None,
             exported: None,
             paper: true,
             changes: 0,
@@ -274,8 +293,7 @@ impl Studio {
     }
 
     pub fn title(&self) -> String {
-        let name = self.path.as_ref().and_then(|path| path.file_stem());
-        let name = name.map_or("New drawing".into(), |name| name.to_string_lossy());
+        let name = self.known_name().unwrap_or("New drawing".to_owned());
         let mark = if self.is_unsaved() { "\u{2022} " } else { "" };
         format!("{mark}{name} - Drawer")
     }
@@ -402,6 +420,10 @@ impl Studio {
                     lifted.placement = placement;
                 }
             }
+            Hold::Cropping(old, grip, from) => {
+                let to = show.motion.view().to_canvas(place, window);
+                show.crop = Some(cropping::moved(*old, *grip, *from, to, show.size));
+            }
             Hold::Moving => {
                 if let Some(before) = before {
                     show.motion.drag([place[0] - before[0], place[1] - before[1]], window);
@@ -490,7 +512,16 @@ impl Studio {
         };
         let alike = settings.alike;
         match settings.tool {
-            Tool::Draw => {}
+            Tool::Draw | Tool::Adjust => {}
+            Tool::Crop => {
+                let show = lock(&self.shared.show);
+                if let Some(frame) = show.crop {
+                    let (view, window) = (show.motion.view(), show.window());
+                    let grip =
+                        cropping::grip(frame, show.size, &view, window, on_screen, show.scale);
+                    self.hold = Hold::Cropping(frame, grip, place);
+                }
+            }
             Tool::Fill => {
                 let brush = settings.brush;
                 let (color, opacity) = (brush.color, brush.opacity);
@@ -596,7 +627,7 @@ impl Studio {
             return;
         }
         if !self.leaves_lifted(&action) {
-            self.put_down(true);
+            self.end_tool();
         }
         match action {
             Action::New => self.leave(Then::New),
@@ -605,7 +636,7 @@ impl Studio {
             Action::SaveAs => self.ask_where_to_save(),
             Action::SaveNumbered => self.save_numbered(),
             // While something is moved, only that is taken back.
-            Action::Undo if self.has_lifted() => self.put_down(false),
+            Action::Undo if self.tool().has_end() => self.put_down(false),
             Action::Undo => self.change(Job::Undo),
             Action::Redo => self.change(Job::Redo),
             Action::Fit | Action::FullSize | Action::ZoomIn | Action::ZoomOut => {
@@ -682,7 +713,8 @@ impl Studio {
             Action::PutDown => self.put_down(true),
             Action::PutBack => self.put_down(false),
             Action::Flip(sides) => {
-                if let Some(lifted) = &mut lock(&self.shared.show).lifted {
+                let moves = self.tool() == Tool::Move;
+                if let Some(lifted) = lock(&self.shared.show).lifted.as_mut().filter(|_| moves) {
                     // As it is seen, however it is turned: a flipped piece turns the other way.
                     let Placement { scale, angle, .. } = &mut lifted.placement;
                     for (scale, flip) in scale.iter_mut().zip(sides) {
@@ -697,48 +729,90 @@ impl Studio {
                 Some((path, paper)) => self.export(path, paper),
                 None => self.ask(Some(Question::Export)),
             },
+            Action::Place => self.wishes.push_back(Wish::AskWhatToPlace),
+            Action::Resize => {
+                // The size as it is after everything that was done until now.
+                let shared = Arc::clone(&self.shared);
+                self.copy(move |document, _| {
+                    let size = [document.width(), document.height()];
+                    lock(&shared.status).question.get_or_insert(Question::Resize(size));
+                    shared.refresh_panels();
+                });
+            }
             Action::Answer(answer) => self.answer(answer),
         }
     }
 
     // Tools
 
-    fn has_lifted(&self) -> bool {
-        lock(&self.shared.settings).tool == Tool::Move
+    fn tool(&self) -> Tool {
+        lock(&self.shared.settings).tool
     }
 
-    /// Whether something that is moved can stay in the hand while this happens.
+    /// Whether something that is moved, or a tool like that, can stay while this happens.
     fn leaves_lifted(&self, action: &Action) -> bool {
         use Action::{Answer, Fit, Flip, FullSize, PutBack, PutDown, Undo, Use, ZoomIn, ZoomOut};
         let same = matches!(
             action,
             Fit | FullSize | ZoomIn | ZoomOut | Undo | PutDown | PutBack | Flip(_) | Answer(_)
         );
-        same || *action == Use(Tool::Move)
+        same || *action == Use(self.tool())
     }
 
     fn use_this(&mut self, tool: Tool) {
         let mut settings = lock(&self.shared.settings);
         let before = std::mem::replace(&mut settings.tool, tool);
         settings.picking = false;
+        let new = before != tool;
+        if new && tool == Tool::Adjust {
+            settings.adjust = Adjust::default();
+        }
         drop(settings);
-        if tool == Tool::Move && before != tool {
-            let _ = self.painter.send(Job::Lift);
+        let job = match tool {
+            Tool::Move => Some(Job::Lift),
+            Tool::Adjust => Some(Job::LiftColors),
+            Tool::Crop => Some(Job::Crop),
+            _ => None,
+        };
+        if let Some(job) = job.filter(|_| new) {
+            let _ = self.painter.send(job);
         }
         self.shared.bell.ring(Rung::Once);
         self.shared.refresh_panels();
     }
 
-    /// Ends moving, if something is moved. `stays`: at its new place.
+    /// Something else begins. Whoever moved something or changed colors sees it already, so it
+    /// stays. But nothing gets cropped without saying so.
+    fn end_tool(&mut self) {
+        self.put_down(self.tool() != Tool::Crop);
+    }
+
+    /// Ends moving, changing colors or cropping. `stays`: with what was done.
     fn put_down(&mut self, stays: bool) {
-        if !self.has_lifted() {
+        let settings = *lock(&self.shared.settings);
+        if !settings.tool.has_end() {
             return;
         }
+        // In this order the display never sees what is lifted without its colors.
+        let mut show = lock(&self.shared.show);
+        let (lifted, crop, size) = (show.lifted.take(), show.crop.take(), show.size);
+        drop(show);
         lock(&self.shared.settings).tool = Tool::Draw;
-        let lifted = lock(&self.shared.show).lifted.take();
-        let placement = lifted.filter(|_| stays).map(|lifted| lifted.placement);
         self.hold = Hold::Nothing;
-        self.change(Job::Land(placement));
+        match settings.tool {
+            Tool::Adjust => self.change(Job::Adjust(stays.then_some(settings.adjust))),
+            Tool::Crop => {
+                let frame = crop.filter(|&frame| stays && frame != cropping::everything(size));
+                if let Some(frame) = frame {
+                    self.change(Job::Edit(Edit::Crop(frame)));
+                }
+                self.shared.bell.ring(Rung::Once);
+            }
+            _ => {
+                let placement = lifted.filter(|_| stays).map(|lifted| lifted.placement);
+                self.change(Job::Land(placement));
+            }
+        }
         self.shared.refresh_panels();
     }
 
@@ -752,15 +826,39 @@ impl Studio {
 
     /// The user wants to close the window, or opened a file from outside.
     pub fn close(&mut self) {
-        self.put_down(true);
+        self.end_tool();
         // Closing a second time must not lose the drawing either: the question stays.
         self.ask(None);
         self.leave(Then::Close);
     }
 
     pub fn open_this(&mut self, path: PathBuf) {
-        self.put_down(true);
+        self.end_tool();
         self.leave(Then::OpenThis(path));
+    }
+
+    /// A file was dropped into the window. A picture becomes a layer, unless nothing is there yet.
+    pub fn dropped(&mut self, path: PathBuf) {
+        if lock(&self.shared.status).question.is_some() {
+            return;
+        }
+        let drawing = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION));
+        let nothing_yet = !self.touched && self.known_name().is_none();
+        if drawing || nothing_yet {
+            self.open_this(path);
+        } else {
+            let _ = self.files.send(FileJob::Place(path));
+        }
+    }
+
+    fn place(&mut self, picture: Box<Document>, name: String) {
+        if self.is_busy() {
+            self.let_go(Instant::now());
+        }
+        self.end_tool();
+        self.change(Job::Place(picture, name));
+        // It is in the middle. Most of the time it belongs somewhere else.
+        self.use_this(Tool::Move);
     }
 
     fn change(&mut self, job: Job) {
@@ -944,8 +1042,22 @@ impl Studio {
             }
             Answer::Export { paper } => {
                 self.paper = paper;
-                let name = self.name();
+                let mut name = self.name();
+                if self.path.is_none() && self.called.is_some() {
+                    // Not over the photo.
+                    name += " edited";
+                }
                 self.wishes.push_back(Wish::AskWhereToExport { name });
+            }
+            Answer::Resize(size) => {
+                let most = self.max_side;
+                if size.iter().any(|side| !(1..=most).contains(side)) {
+                    self.ask(Some(Question::Problem(format!(
+                        "A drawing can be 1 to {most} pixels wide and high."
+                    ))));
+                } else {
+                    self.change(Job::Edit(Edit::Resize(size)));
+                }
             }
             Answer::Create([width, height]) => {
                 let most = self.max_side;
@@ -971,8 +1083,11 @@ impl Studio {
 
     /// Without folder and ending.
     fn name(&self) -> String {
-        let name = self.path.as_ref().and_then(|path| path.file_stem());
-        name.map_or("Drawing".into(), |name| name.to_string_lossy()).into_owned()
+        self.known_name().unwrap_or("Drawing".to_owned())
+    }
+
+    fn known_name(&self) -> Option<String> {
+        self.path.as_deref().map(stem).or(self.called.clone())
     }
 
     fn ask_where_to_save(&mut self) {
@@ -1008,7 +1123,14 @@ impl Studio {
 
     /// Another drawing takes the place of this one.
     fn start(&mut self, document: Box<Document>, desk: Option<Desk>) {
+        let mut settings = lock(&self.shared.settings);
+        if settings.tool.has_end() {
+            settings.tool = Tool::Draw;
+        }
+        drop(settings);
+        self.hold = Hold::Nothing;
         let mut show = lock(&self.shared.show);
+        (show.lifted, show.crop) = (None, None);
         show.size = [document.width(), document.height()];
         show.paper = document.paper;
         show.fitted = true;
@@ -1034,12 +1156,17 @@ impl Studio {
             settings.brush = Brush { size, opacity, color, ..settings.brush };
         }
         self.clear_recovery();
-        (self.path, self.exported) = (None, None);
+        (self.path, self.called, self.exported) = (None, None, None);
         self.saved_state = 0;
         self.then = None;
         let _ = self.painter.send(Job::Start(document));
         self.changes += 1;
         self.touched = false;
+    }
+
+    fn cant_open(&mut self, path: &Path, problem: &str) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.ask(Some(Question::Problem(format!("Can't open {name}: {problem}."))));
     }
 
     /// News from another thread.
@@ -1100,10 +1227,7 @@ impl Studio {
                     self.path = Some(path);
                     self.shared.refresh_panels();
                 }
-                Err(problem) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.ask(Some(Question::Problem(format!("Can't open {name}: {problem}."))));
-                }
+                Err(problem) => self.cant_open(&path, &problem),
             },
             Message::SaveTo(Some(path)) => self.save_to(files::with_ending(path, EXTENSION)),
             // Then whatever comes next must not happen either.
@@ -1113,7 +1237,22 @@ impl Studio {
             }
             Message::ExportTo(None) => {}
             Message::OpenFrom(Some(path)) => self.go_on(Then::OpenThis(path)),
-            Message::OpenFrom(None) => {}
+            Message::PlaceFrom(Some(path)) => drop(self.files.send(FileJob::Place(path))),
+            Message::OpenFrom(None) | Message::PlaceFrom(None) => {}
+            Message::Picture { path, result, place } => match result {
+                Ok(picture) if place => self.place(picture, stem(&path)),
+                Ok(picture) if picture.width().max(picture.height()) > self.max_side => {
+                    self.ask(Some(Question::Problem(
+                        "The picture is too big for the graphics of this computer.".to_owned(),
+                    )));
+                }
+                Ok(picture) => {
+                    self.start(picture, None);
+                    self.called = Some(stem(&path));
+                    self.shared.refresh_panels();
+                }
+                Err(problem) => self.cant_open(&path, &problem),
+            },
             Message::Hand(hand, at) => match hand {
                 Hand::Move(place) => self.mouse(Some(place), at),
                 Hand::Down => {
@@ -1181,6 +1320,11 @@ fn fill_layers(document: &mut Document, count: u32) {
         }
     }
     document.active = count as usize / 2;
+}
+
+/// The name of a file without its ending.
+fn stem(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn middle([left, top, right, bottom]: [f64; 4]) -> [f64; 2] {

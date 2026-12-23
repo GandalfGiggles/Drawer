@@ -41,6 +41,9 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
             ("i", true, false) => Some(Action::Edit(Edit::InvertSelection)),
             ("j", false, false) => Some(Action::Edit(Edit::CopyLayer)),
             ("n", true, false) => Some(Action::Edit(Edit::NewLayer)),
+            ("o", true, false) => Some(Action::Place),
+            ("u", false, false) => Some(Action::Use(Tool::Adjust)),
+            ("i", false, true) => Some(Action::Resize),
             ("t", false, false) => Some(Action::Use(Tool::Move)),
             _ => None,
         };
@@ -69,6 +72,7 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
         ("m", _) => Some(Action::Use(Tool::Box)),
         ("l", _) => Some(Action::Use(Tool::Lasso)),
         ("w", _) => Some(Action::Use(Tool::Wand)),
+        ("c", _) => Some(Action::Use(Tool::Crop)),
         ("v", _) => Some(Action::Use(Tool::Move)),
         ("[", _) | (_, Some(KeyCode::BracketLeft)) => Some(Action::Smaller),
         ("]", _) | (_, Some(KeyCode::BracketRight)) => Some(Action::Bigger),
@@ -107,6 +111,11 @@ mod tests {
         assert_eq!(press("b", ModifiersState::empty()), Some(Action::Brush));
         assert_eq!(press("i", ModifiersState::empty()), Some(Action::Pick));
         assert_eq!(press("g", ModifiersState::empty()), Some(Action::Use(Tool::Fill)));
+        assert_eq!(press("c", ModifiersState::empty()), Some(Action::Use(Tool::Crop)));
+        assert_eq!(press("c", command), None);
+        assert_eq!(press("u", command), Some(Action::Use(Tool::Adjust)));
+        assert_eq!(press("i", command | alt), Some(Action::Resize));
+        assert_eq!(press("O", command | shift), Some(Action::Place));
         assert_eq!(press("e", command), Some(Action::ExportAgain));
         assert_eq!(press("N", command | shift), Some(Action::Edit(Edit::NewLayer)));
         let delete = action(&Key::Named(NamedKey::Delete), None, ModifiersState::empty());

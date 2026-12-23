@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 brush.workspace = true
 canvas.workspace = true
+image.workspace = true
+moxcms.workspace = true
 png.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true

@@ -60,7 +60,8 @@ pub fn open(path: &Path, desk: Desk) -> Result<Opened, OpenError> {
     let id = info(&file, "id")?.unwrap_or_default();
     let saves = info(&file, "saves")?.unwrap_or_default();
     let desk = read_desk(&file, desk)?;
-    Ok(Opened { document, desk, saved: Saved { path: path.to_owned(), id, saves, stamps } })
+    let size = [document.width(), document.height()];
+    Ok(Opened { document, desk, saved: Saved { path: path.to_owned(), id, saves, size, stamps } })
 }
 
 fn info<T: FromSql>(file: &Connection, name: &str) -> Result<Option<T>, OpenError> {

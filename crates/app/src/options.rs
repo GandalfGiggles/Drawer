@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use render::FrameRate;
 
+use crate::shared::Tool;
+
 const LONGEST_TEST: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,8 +34,8 @@ pub struct Options {
     pub canvas: [u32; 2],
     /// So many layers, all of them full, to see how fast that is.
     pub layers: u32,
-    /// The speed test moves the active layer instead of drawing.
-    pub moves: bool,
+    /// The speed test moves the active layer or changes its colors instead of drawing.
+    pub tool: Tool,
 }
 
 impl Default for Options {
@@ -52,7 +54,7 @@ impl Default for Options {
             threads: None,
             canvas: [4000, 4000],
             layers: 1,
-            moves: false,
+            tool: Tool::Draw,
         }
     }
 }
@@ -84,7 +86,8 @@ impl Options {
                 }
                 "--threads" => options.threads = Some(number(name, &value()?, 1, 16)?),
                 "--layers" => options.layers = number(name, &value()?, 1, 100)?,
-                "--move" => options.moves = true,
+                "--move" => options.tool = Tool::Move,
+                "--adjust" => options.tool = Tool::Adjust,
                 "--canvas" => options.canvas = size(name, &value()?)?,
                 _ if name.starts_with("--") => return Err(format!("don't know {name}")),
                 _ => options.open = Some(word.into()),

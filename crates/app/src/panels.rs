@@ -1,10 +1,12 @@
 //! The panels around the canvas.
 
 use brush::Kind;
+use canvas::Adjust;
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{Button, ComboBox, DragValue, Key, Modal, PopupCloseBehavior, Slider, Ui};
 use render::{FrameRate, FrameStats};
 
+use crate::cropping::Frame;
 use crate::edit::Edit;
 use crate::keys::COMMAND;
 use crate::layers;
@@ -15,6 +17,9 @@ use crate::studio::{Action, Answer};
 
 const FIXED_RATES: [u32; 6] = [60, 120, 144, 160, 180, 240];
 
+/// Where the panels remember what is typed.
+const RESIZING: &str = "other size of the drawing";
+
 pub struct Facts {
     pub status: Status,
     /// Refreshes of the screen that the window is on.
@@ -22,6 +27,8 @@ pub struct Facts {
     pub zoom: f64,
     pub angle: f64,
     pub size: [u32; 2],
+    /// What stays when it is cropped.
+    pub crop: Option<Frame>,
     /// The pointer is over the canvas.
     pub over_canvas: bool,
     /// `Alt` is down, so a click takes a color.
@@ -43,6 +50,7 @@ impl Facts {
             zoom: view.zoom,
             angle: view.angle,
             size: show.size,
+            crop: show.crop,
             over_canvas,
             picking: show.picking,
             moving: show.moving,
@@ -152,6 +160,7 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
         }
     }
     MenuButton::new("Selection").ui(ui, |ui| selection(ui, actions, facts));
+    MenuButton::new("Picture").ui(ui, |ui| picture(ui, actions));
     ui.separator();
     if ui.selectable_label(settings.layers, "Layers").clicked() {
         settings.layers ^= true;
@@ -176,6 +185,73 @@ fn selection(ui: &mut Ui, actions: &mut Vec<Action>, facts: &Facts) {
     }
 }
 
+fn picture(ui: &mut Ui, actions: &mut Vec<Action>) {
+    for (text, help, keys, action) in [
+        (
+            "Brightness and colors",
+            "Of the layer, or of what is selected on it",
+            format!("{COMMAND}+U"),
+            Action::Use(Tool::Adjust),
+        ),
+        (
+            "Crop",
+            "Cuts off what is around a box. It begins at the selection.",
+            "C".to_owned(),
+            Action::Use(Tool::Crop),
+        ),
+        (
+            "Resize",
+            "Makes the whole drawing bigger or smaller, with all layers",
+            format!("{COMMAND}+Alt+I"),
+            Action::Resize,
+        ),
+        (
+            "Add a picture",
+            "As a new layer. Or drop the file into the window.",
+            format!("{COMMAND}+Shift+O"),
+            Action::Place,
+        ),
+    ] {
+        if ui.add(Button::new(text).shortcut_text(keys)).on_hover_text(help).clicked() {
+            actions.push(action);
+        }
+    }
+}
+
+/// Done and Cancel, for tools that have an end.
+fn ends(ui: &mut Ui, actions: &mut Vec<Action>) {
+    for (text, help, action) in
+        [("Done", "Enter", Action::PutDown), ("Cancel", "Esc", Action::PutBack)]
+    {
+        if ui.button(text).on_hover_text(help).clicked() {
+            actions.push(action);
+        }
+    }
+}
+
+fn about_colors(ui: &mut Ui, adjust: &mut Adjust) {
+    ui.spacing_mut().slider_width = 90.0;
+    for (name, help, value, most, unit) in [
+        ("Brightness", "Black stays black, white stays white", &mut adjust.brightness, 100.0, ""),
+        ("Contrast", "Between dark and light", &mut adjust.contrast, 100.0, ""),
+        ("Saturation", "How strong the colors are", &mut adjust.saturation, 100.0, ""),
+        ("Warmth", "Left bluer, right more yellow", &mut adjust.warmth, 100.0, ""),
+        ("Hue", "Turns all colors into others", &mut adjust.hue, 180.0, "\u{b0}"),
+    ] {
+        // Only the hue is not a part of something.
+        let whole = if unit.is_empty() { most } else { 1.0 };
+        let mut shown = (*value * whole).round();
+        ui.label(name).on_hover_text(help);
+        let slider = Slider::new(&mut shown, -most..=most).suffix(unit).max_decimals(0);
+        if ui.add(slider).on_hover_text(help).changed() {
+            *value = shown.round() / whole;
+        }
+    }
+    if ui.add_enabled(!adjust.is_nothing(), Button::new("All to 0")).clicked() {
+        *adjust = Adjust::default();
+    }
+}
+
 /// The second row: what can be set for the tool that is used.
 fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
     match settings.tool {
@@ -189,9 +265,8 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
             ui.label("Drag to select. Shift adds, Alt takes away, a click selects nothing.");
         }
         Tool::Move => {
+            ends(ui, actions);
             for (text, help, action) in [
-                ("Done", "Enter", Action::PutDown),
-                ("Cancel", "Esc", Action::PutBack),
                 ("Flip sideways", "Left becomes right", Action::Flip([true, false])),
                 ("Flip upside down", "Top becomes bottom", Action::Flip([false, true])),
             ] {
@@ -202,6 +277,17 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
             ui.label("Drag inside to move, a handle to scale, outside to turn.").on_hover_text(
                 "With Shift, corners change the shape too, and it turns in steps of 15\u{b0}.",
             );
+        }
+        Tool::Adjust => {
+            ends(ui, actions);
+            about_colors(ui, &mut settings.adjust);
+        }
+        Tool::Crop => {
+            ends(ui, actions);
+            if let Some([left, top, right, bottom]) = facts.crop {
+                ui.label(format!("{} \u{d7} {}", right - left, bottom - top));
+            }
+            ui.label("Drag a handle, or drag a new box. What is dark will be cut off.");
         }
     }
     ui.separator();
@@ -375,6 +461,29 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 ui.data_mut(|data| data.insert_temp(id, size));
                 buttons(ui, &[("Create", Answer::Create(size)), ("Cancel", Answer::Cancel)]);
             }
+            Question::Resize(old) => {
+                ui.heading("Resize the drawing");
+                let id = egui::Id::unique(RESIZING);
+                let (mut size, mut keeps) =
+                    ui.data(|data| data.get_temp(id)).unwrap_or((*old, true));
+                let mut changed = [false; 2];
+                ui.horizontal(|ui| {
+                    for (i, name) in ["wide,", "high"].into_iter().enumerate() {
+                        let side = DragValue::new(&mut size[i]).range(1..=canvas::MAX_SIDE);
+                        changed[i] = ui.add(side.suffix(" px")).changed();
+                        ui.label(name);
+                    }
+                });
+                changed[0] |= ui.checkbox(&mut keeps, "Keep the shape").changed();
+                if let Some(i) = changed.iter().position(|&changed| changed && keeps) {
+                    let ratio = f64::from(size[i]) / f64::from(old[i]);
+                    let other = (f64::from(old[1 - i]) * ratio).round();
+                    size[1 - i] = other.clamp(1.0, f64::from(canvas::MAX_SIDE)) as u32;
+                }
+                ui.label(format!("Now it is {} \u{d7} {}.", old[0], old[1]));
+                ui.data_mut(|data| data.insert_temp(id, (size, keeps)));
+                buttons(ui, &[("Resize", Answer::Resize(size)), ("Cancel", Answer::Cancel)]);
+            }
             Question::Export => {
                 ui.heading("Export a PNG picture");
                 ui.label("What should be where nothing is drawn?");
@@ -414,7 +523,10 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
     }
     if answer.is_some() {
         // The next new drawing starts with the size of the one that is there then.
-        ui.data_mut(|data| data.remove::<[u32; 2]>(egui::Id::unique("size of a new drawing")));
+        ui.data_mut(|data| {
+            data.remove::<[u32; 2]>(egui::Id::unique("size of a new drawing"));
+            data.remove::<([u32; 2], bool)>(egui::Id::unique(RESIZING));
+        });
     }
     actions.extend(answer.map(Action::Answer));
 }
@@ -638,6 +750,7 @@ mod tests {
             (Question::Unsaved, "Don't save", Answer::DontSave),
             (Question::Unsaved, "Cancel", Answer::Cancel),
             (Question::NewSize([4000, 3000]), "Create", Answer::Create([4000, 3000])),
+            (Question::Resize([4000, 3000]), "Resize", Answer::Resize([4000, 3000])),
             (Question::Problem("Oh.".to_owned()), "OK", Answer::Cancel),
             (Question::Export, "The paper", Answer::Export { paper: true }),
             (Question::Export, "Nothing (see-through)", Answer::Export { paper: false }),
@@ -690,6 +803,27 @@ mod tests {
         assert_eq!(bar.actions[..2], [Action::PutDown, Action::PutBack]);
         assert_eq!(bar.actions[2..], flips);
         bar.actions.clear();
+        for (text, action) in [
+            ("Brightness and colors", Action::Use(Tool::Adjust)),
+            ("Crop", Action::Use(Tool::Crop)),
+            ("Resize", Action::Resize),
+            ("Add a picture", Action::Place),
+        ] {
+            bar.click("Picture");
+            bar.click(text);
+            assert_eq!(bar.actions.pop(), Some(action));
+        }
+        bar.settings.tool = Tool::Adjust;
+        bar.settings.adjust.warmth = 0.5;
+        bar.click("All to 0");
+        assert!(bar.settings.adjust.is_nothing());
+        for tool in [Tool::Adjust, Tool::Crop] {
+            bar.settings.tool = tool;
+            bar.click("Done");
+            bar.click("Cancel");
+            assert_eq!(bar.actions, [Action::PutDown, Action::PutBack]);
+            bar.actions.clear();
+        }
         bar.settings.tool = Tool::Wand;
         bar.click("Look at all layers");
         assert!(!bar.settings.alike.all_layers);
@@ -735,15 +869,18 @@ mod tests {
     #[test]
     fn looking_changes_nothing() {
         let mut bar = Bar::new();
-        for tool in [Tool::Draw, Tool::Fill, Tool::Box, Tool::Wand, Tool::Move] {
+        for tool in [Tool::Draw, Tool::Fill, Tool::Wand, Tool::Move, Tool::Adjust, Tool::Crop] {
             bar.settings.tool = tool;
             for percent in 0..=100 {
                 let part = percent as f32 / 100.0;
                 bar.layers[1].opacity = part;
                 bar.settings.alike.tolerance = part;
+                let adjust = Adjust { contrast: part, hue: percent as f32, ..Default::default() };
+                bar.settings.adjust = adjust;
                 bar.settings.brush.opacity = part.max(0.01);
                 bar.frame(Vec::new());
                 assert_eq!(bar.actions, [], "{percent}");
+                assert_eq!(bar.settings.adjust, adjust);
                 assert!((bar.settings.alike.tolerance - part).abs() < 1e-5);
                 assert!((bar.settings.brush.opacity - part.max(0.01)).abs() < 1e-5);
             }

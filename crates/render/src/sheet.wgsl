@@ -24,6 +24,14 @@ struct Settings {
     piece_opacity: f32,
     // 0 is no piece, then normal, multiply and screen.
     piece_blend: u32,
+    // 1: the piece gets other colors, as `canvas::Recolor` says.
+    recolor: u32,
+    // What stays bright: left, top, right, bottom. All 0: everything.
+    crop: vec4f,
+    recolor_gains: vec3f,
+    recolor_power: f32,
+    recolor_mix: mat3x3f,
+    recolor_contrast: f32,
 }
 @group(0) @binding(0) var<uniform> settings: Settings;
 @group(0) @binding(1) var smoothly: sampler;
@@ -60,6 +68,24 @@ fn color_at(source: texture_2d<f32>, place: vec2f, size: vec2f, zoom: f32) -> ve
     return textureSampleLevel(source, smoothly, (whole + 0.5 + edge) / whole_size, 0.0);
 }
 
+// The same as in `adjust.rs`. The color is multiplied with alpha.
+fn recolored(old: vec4f) -> vec4f {
+    if old.a <= 0.0 {
+        return old;
+    }
+    let power = vec3f(settings.recolor_power);
+    let bright = clamp(old.rgb / old.a * settings.recolor_gains, vec3f(1e-6), vec3f(1.0));
+    let value = pow(bright, power);
+    var color = 0.5 + (value - 0.5) * settings.recolor_contrast;
+    if settings.recolor_contrast >= 1.0 {
+        let contrast = vec3f(settings.recolor_contrast);
+        let dark = 0.5 * pow(max(2.0 * value, vec3f(1e-6)), contrast);
+        let light = 1.0 - 0.5 * pow(max(2.0 - 2.0 * value, vec3f(1e-6)), contrast);
+        color = select(light, dark, value < vec3f(0.5));
+    }
+    return vec4f(clamp(color * settings.recolor_mix, vec3f(0.0), vec3f(1.0)) * old.a, old.a);
+}
+
 // Puts what is moved, and everything above it, over the color of the drawing.
 fn with_piece(below: vec3f, at: vec2f) -> vec3f {
     let place = settings.piece_turn * at + settings.piece_start;
@@ -67,8 +93,11 @@ fn with_piece(below: vec3f, at: vec2f) -> vec3f {
     let to_edge = min(place - bounds.xy, bounds.zw - place) * settings.piece_zoom;
     let inside = clamp(min(to_edge.x, to_edge.y) + 0.5, 0.0, 1.0);
     let whole_size = vec2f(textureDimensions(piece));
-    let over = color_at(piece, place, whole_size, settings.piece_zoom)
-        * (inside * settings.piece_opacity);
+    var found = color_at(piece, place, whole_size, settings.piece_zoom);
+    if settings.recolor != 0u {
+        found = recolored(found);
+    }
+    let over = found * (inside * settings.piece_opacity);
     var color = over.rgb + below * (1.0 - over.a);
     if settings.piece_blend == 2u {
         color = below * (over.rgb + 1.0 - over.a);
@@ -99,6 +128,9 @@ fn sheet(@builtin(position) place: vec4f) -> @location(0) vec4f {
     var drawn = ink.rgb + settings.paper * (1.0 - ink.a);
     if settings.piece_blend != 0u {
         drawn = with_piece(drawn, at);
+    }
+    if settings.crop.z > 0.0 && (any(at < settings.crop.xy) || any(at >= settings.crop.zw)) {
+        drawn *= 0.35;
     }
     var color = mix(settings.around, drawn, inside);
 

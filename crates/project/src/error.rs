@@ -46,6 +46,9 @@ pub enum OpenError {
     NotFound,
     NotADrawing,
     Newer,
+    /// Neither a drawing nor a picture that Drawer knows.
+    UnknownPicture,
+    TooBig,
     Damaged(String),
     Database(rusqlite::Error),
 }
@@ -56,6 +59,10 @@ impl fmt::Display for OpenError {
             Self::NotFound => f.write_str("there is no such file"),
             Self::NotADrawing => f.write_str("this is not a Drawer file"),
             Self::Newer => f.write_str("this file was made with a newer version of Drawer"),
+            Self::UnknownPicture => {
+                f.write_str("Drawer can open drawings, and PNG, JPEG, WebP and BMP pictures")
+            }
+            Self::TooBig => f.write_str("the picture is too big"),
             Self::Damaged(what) => write!(f, "the file is damaged: {what}"),
             Self::Database(problem) => problem.fmt(f),
         }

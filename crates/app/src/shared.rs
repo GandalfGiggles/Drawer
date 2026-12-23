@@ -12,9 +12,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use brush::{Brush, Kind};
-use canvas::{Alike, LayerInfo, Patch};
+use canvas::{Adjust, Alike, LayerInfo, Patch};
 use render::{FrameRate, FrameStats, Lifted, PanelPicture, Part, SelectionPicture};
 
+use crate::cropping::Frame;
 use crate::motion::Motion;
 use crate::panel_thread::PanelEvent;
 use crate::shelf::OwnBrush;
@@ -83,6 +84,8 @@ pub struct Show {
     pub paper: [u8; 3],
     /// What the hand moves, scales or turns.
     pub lifted: Option<Lifted>,
+    /// What stays when the drawing is cropped.
+    pub crop: Option<Frame>,
     /// The line around a selection while the hand makes it, in pixels of the drawing.
     pub outline: Vec<[f64; 2]>,
     /// Somebody wants to have the next picture.
@@ -110,6 +113,7 @@ impl Default for Show {
             size: [1, 1],
             paper: [255; 3],
             lifted: None,
+            crop: None,
             outline: Vec::new(),
             #[cfg(test)]
             copy: None,
@@ -188,6 +192,16 @@ pub enum Tool {
     Wand,
     /// Moves, scales and turns.
     Move,
+    /// Brightness and colors.
+    Adjust,
+    Crop,
+}
+
+impl Tool {
+    /// Has to be ended, with or without what it did.
+    pub fn has_end(self) -> bool {
+        matches!(self, Self::Move | Self::Adjust | Self::Crop)
+    }
 }
 
 /// What the user can choose.
@@ -205,6 +219,8 @@ pub struct Settings {
     pub layers: bool,
     /// For filling, and for selecting by color.
     pub alike: Alike,
+    /// What `Tool::Adjust` does.
+    pub adjust: Adjust,
     pub frame_rate: FrameRate,
     /// Quick lines get thinner.
     pub speed_pressure: bool,
@@ -232,6 +248,7 @@ impl Default for Settings {
             maker: false,
             layers: true,
             alike: Alike { tolerance: 0.15, all_layers: true },
+            adjust: Adjust::default(),
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
             firmness: 0.0,
@@ -306,6 +323,8 @@ pub enum Question {
     /// The drawing is not saved. What would happen to it?
     Unsaved,
     NewSize([u32; 2]),
+    /// How big should this drawing become?
+    Resize([u32; 2]),
     /// How should the picture look that is made of the drawing?
     Export,
     /// A crash left this drawing behind, so many minutes ago.

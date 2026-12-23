@@ -35,6 +35,8 @@ pub enum FileJob {
         path: PathBuf,
         desk: Desk,
     },
+    /// A picture that becomes a layer.
+    Place(PathBuf),
     /// A new drawing has no file yet.
     Forget,
     /// Autosave. `original` is the file of the user.
@@ -100,6 +102,17 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
                 let result = project::export(&document, &path, paper);
                 let result = result.map_err(|problem| problem.to_string());
                 tell(Message::Exported { path, result });
+            }
+            FileJob::Open { path, .. } if path.is_file() && !project::is_drawing(&path) => {
+                let result = project::open_picture(&path).map_err(|p| p.to_string());
+                if result.is_ok() {
+                    last = None;
+                }
+                tell(Message::Picture { path, result: result.map(Box::new), place: false });
+            }
+            FileJob::Place(path) => {
+                let result = project::open_picture(&path).map_err(|p| p.to_string());
+                tell(Message::Picture { path, result: result.map(Box::new), place: true });
             }
             FileJob::Open { path, desk } => {
                 let result = project::open(&path, desk).map_err(|problem| problem.to_string());

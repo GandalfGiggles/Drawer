@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use canvas::Recolor;
 use render::{Effort, FrameMeter, FrameRate, Lifted, Lines, Look, News, Pace, Ring, Screen};
 
-use crate::placing;
 use crate::shared::{Rung, Shared, Tool, lock};
 use crate::speed_test::SpeedTest;
 use crate::studio::{Alarm, Message, Tell};
+use crate::{cropping, placing};
 
 /// After the last movement it goes on for a moment. That keeps the frames even while drawing,
 /// also with a mouse that says less often where it is than the screen shows pictures.
@@ -33,8 +34,20 @@ pub fn start(
         let _alarm = Alarm::new(&tell, "display");
         lock(&shared.status).graphics = screen.describe();
         let (meter, pace) = Default::default();
-        let (lifted, floats) = (None, false);
-        Display { screen, shared, tell, meter, pace, speed_test, has_window, lifted, floats }.work()
+        let (lifted, recolor, floats) = (None, None, false);
+        Display {
+            screen,
+            shared,
+            tell,
+            meter,
+            pace,
+            speed_test,
+            has_window,
+            lifted,
+            recolor,
+            floats,
+        }
+        .work()
     };
     thread.spawn(run).expect("threads can be started")
 }
@@ -49,6 +62,8 @@ struct Display {
     has_window: bool,
     /// What the hand moves. It stays here until the drawing is ready without it.
     lifted: Option<Lifted>,
+    /// The colors that it gets, if it is not moved but changed.
+    recolor: Option<Recolor>,
     /// The graphics chip has it as a picture of its own now.
     floats: bool,
 }
@@ -222,13 +237,21 @@ impl Display {
             });
         self.lifted = show.lifted.or(self.lifted);
         let lifted = self.lifted.filter(|_| self.floats);
-        let look = Look { view, paper: show.paper, ring, lifted };
+        if show.lifted.is_some() {
+            self.recolor = (settings.tool == Tool::Adjust).then(|| settings.adjust.recolor());
+        }
+        let (recolor, crop) = (self.recolor, show.crop);
+        let look = Look { view, paper: show.paper, ring, lifted, recolor, crop };
         let on_screen = |place: [f64; 2]| view.to_window(place, window).map(|v| v as f32);
         let mut lines = Lines { width: line as f32, ..Default::default() };
         if show.outline.len() > 1 {
             lines.loops.push(show.outline.iter().copied().map(on_screen).collect());
         }
-        if let Some(lifted) = &show.lifted {
+        if let Some(frame) = crop {
+            lines.loops.push(cropping::corners(frame).map(on_screen).to_vec());
+            lines.handles = cropping::handles(frame).map(on_screen).to_vec();
+        }
+        if let Some(lifted) = show.lifted.as_ref().filter(|_| recolor.is_none()) {
             let placement = lifted.placement.settled(lifted.bounds);
             lines.loops.push(placement.corners(lifted.bounds).map(on_screen).to_vec());
             lines.handles = placing::handles(lifted).map(|(_, place)| on_screen(place)).to_vec();
@@ -244,7 +267,10 @@ impl Display {
     /// New pixels, when the hand made them, how long the brush needed, and whether there are
     /// more.
     fn news(&mut self) -> (News, Option<Instant>, Duration, bool) {
-        let (mut news, hand, painted, left) = self.drawing_news();
+        // What came since `change_over` belongs together, and waits for the next picture.
+        let waits = lock(&self.shared.fresh).floats.is_some() && !self.shared.bell.is_over();
+        let (mut news, hand, painted, left) =
+            if waits { (News::default(), None, Duration::ZERO, true) } else { self.drawing_news() };
         news.textures = std::mem::take(&mut lock(&self.shared.panels).textures);
         (news, hand, painted, left)
     }

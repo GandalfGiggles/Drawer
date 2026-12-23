@@ -21,6 +21,9 @@ bytemuck = { version = "1.25", features = ["derive"] }
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+# Reads pictures of other programs. moxcms is a part of it that knows colour profiles.
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+moxcms = "0.8.2"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 png = "0.18.1"
 pollster = "1.0.3"

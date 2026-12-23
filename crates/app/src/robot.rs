@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use canvas::Adjust;
+
 use crate::shared::{Shared, Tool, lock};
 use crate::studio::{Action, Hand, Message, Tell};
 
@@ -18,12 +20,12 @@ pub struct Robot {
 }
 
 impl Robot {
-    pub fn start(shared: &Arc<Shared>, tell: &Tell, moves: bool) -> Self {
+    pub fn start(shared: &Arc<Shared>, tell: &Tell, tool: Tool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, tell, over) = (Arc::clone(shared), Arc::clone(tell), Arc::clone(&stop));
         let run = move || {
-            if moves {
-                let actions = vec![Action::Use(Tool::Move)];
+            if tool != Tool::Draw {
+                let actions = vec![Action::Use(tool)];
                 tell(Message::Panels { output: Box::default(), actions });
             }
             scribble(&shared, &tell, &over);
@@ -57,6 +59,18 @@ fn scribble(shared: &Shared, tell: &Tell, stop: &AtomicBool) {
             (top + bottom) / 2.0 + (bottom - top) * 0.42 * (t * 5.3 + 1.0).sin(),
         ];
         tell(Message::Hand(Hand::Move(place), now));
+        {
+            // Every slider at once, back and forth.
+            let much = (t * 3.0).sin() as f32;
+            let mut settings = lock(&shared.settings);
+            settings.adjust = Adjust {
+                brightness: much,
+                contrast: -much,
+                saturation: much,
+                warmth: -much,
+                hue: much * 180.0,
+            };
+        }
         let number = time.as_nanos() / STROKE.as_nanos() + 1;
         if number != stroke {
             stroke = number;

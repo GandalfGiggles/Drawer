@@ -86,6 +86,13 @@ impl Document {
         Tiles::new(self.width as usize, self.height as usize)
     }
 
+    /// Every layer is empty afterwards.
+    pub(crate) fn empty_with_size(&mut self, [width, height]: [u32; 2]) {
+        (self.width, self.height) = (width, height);
+        let nothing = self.no_tiles();
+        self.layers.iter_mut().for_each(|layer| layer.tiles.clone_from(&nothing));
+    }
+
     /// Adds an empty layer on top.
     pub fn add_layer(&mut self, id: u32, name: String) -> &mut Layer {
         self.layers.push(Layer { info: LayerInfo::new(id, name), tiles: self.no_tiles() });

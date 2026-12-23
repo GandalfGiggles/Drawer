@@ -35,6 +35,12 @@ pub struct Change {
     tiles: Vec<(u32, usize, Option<Arc<Tile>>)>,
     list: Option<List>,
     selection: Option<Option<Arc<Mask>>>,
+    /// Only if it is another one now. Then all tiles there were are in `tiles`.
+    size: Option<[u32; 2]>,
+}
+
+fn size(document: &Document) -> [u32; 2] {
+    [document.width(), document.height()]
 }
 
 impl Change {
@@ -52,6 +58,20 @@ impl Change {
     /// Whatever is different. A copy from before costs next to nothing, so anything can be done
     /// to a drawing without counting what it was.
     pub fn between(before: &Document, after: &Document) -> Option<Self> {
+        let list = Some(List::of(before)).filter(|list| list.layers != List::of(after).layers);
+        let selection = (!same_selection(before, after)).then(|| before.selection.clone());
+        if size(before) != size(after) {
+            let tiles = before.layers.iter().flat_map(|layer| {
+                let filled = layer.tiles.filled();
+                filled.map(|(index, tile)| (layer.info.id, index, Some(Arc::clone(tile))))
+            });
+            return Some(Self {
+                tiles: tiles.collect(),
+                list,
+                selection,
+                size: Some(size(before)),
+            });
+        }
         let nothing = before.no_tiles();
         let layer = |document: &Document, id| {
             document.layer(id).map_or_else(|| nothing.clone(), |layer| layer.tiles.clone())
@@ -66,10 +86,8 @@ impl Change {
                 }
             }
         }
-        let list = Some(List::of(before)).filter(|list| list.layers != List::of(after).layers);
-        let selection = (!same_selection(before, after)).then(|| before.selection.clone());
         let any = !tiles.is_empty() || list.is_some() || selection.is_some();
-        any.then_some(Self { tiles, list, selection })
+        any.then_some(Self { tiles, list, selection, size: None })
     }
 }
 
@@ -84,7 +102,7 @@ fn same_selection(a: &Document, b: &Document) -> bool {
     }
 }
 
-/// The tiles that look different now.
+/// The tiles that look different now. Both drawings have the same size.
 pub fn look_changes(before: &Document, after: &Document) -> Vec<usize> {
     let count = before.no_tiles().len();
     let mut changed = vec![false; count];
@@ -148,6 +166,7 @@ struct Step {
     tiles: Vec<(u32, usize, Kept)>,
     list: Option<List>,
     selection: Option<Option<Arc<Mask>>>,
+    size: Option<[u32; 2]>,
     /// How many of the tiles, from the front, are packed.
     packed: usize,
     /// The state of the drawing that taking or repeating this step leads to.
@@ -200,9 +219,9 @@ impl History {
         for step in self.undone.drain(..) {
             self.bytes -= step.bytes();
         }
-        let Change { tiles, list, selection } = change;
+        let Change { tiles, list, selection, size } = change;
         let tiles = tiles.into_iter().map(|(id, i, tile)| (id, i, Kept::new(tile))).collect();
-        let step = Step { tiles, list, selection, packed: 0, state: self.state };
+        let step = Step { tiles, list, selection, size, packed: 0, state: self.state };
         self.bytes += step.bytes();
         self.done.push_back(step);
         self.state = self.next_state;
@@ -241,6 +260,18 @@ impl History {
     fn swap(&mut self, step: &mut Step, document: &mut Document) {
         self.bytes -= step.bytes();
         let now = step.list.is_some().then(|| List::of(document));
+        // With another size nothing stays at its place, so everything is exchanged.
+        let everything = step.size.map(|other| {
+            step.size = Some(size(document));
+            let layers = document.layers.iter();
+            let tiles = layers.flat_map(|layer| {
+                let filled = layer.tiles.filled();
+                filled.map(|(i, tile)| (layer.info.id, i, Kept::Plain(Arc::clone(tile))))
+            });
+            let tiles: Vec<_> = tiles.collect();
+            document.empty_with_size(other);
+            tiles
+        });
         // Layers that come back have to be there before their pixels.
         for info in step.list.iter().flat_map(|list| &list.layers) {
             if document.layer(info.id).is_none() {
@@ -252,6 +283,9 @@ impl History {
             let layer = document.layer_mut(*layer).expect("a step knows its layers");
             let tile = std::mem::replace(kept, Kept::Nothing).tile();
             *kept = Kept::new(layer.tiles.set(*index, tile));
+        }
+        if let Some(everything) = everything {
+            step.tiles = everything;
         }
         if let Some(list) = std::mem::replace(&mut step.list, now) {
             let mut layers = std::mem::take(&mut document.layers);
@@ -373,12 +407,19 @@ mod tests {
         assert!(history.bytes < 4 * PLAIN_BYTES, "{}", history.bytes);
     }
     /// Everything about a drawing, to compare.
-    fn whole(document: &Document) -> (List, Vec<Vec<Option<u64>>>, Option<Mask>) {
+    type Whole = ([u32; 2], List, Vec<Vec<Option<u64>>>, Option<Mask>);
+
+    fn whole(document: &Document) -> Whole {
         let stamps = |layer: &Layer| {
             (0..layer.tiles.len()).map(|i| layer.tiles.get(i).map(|tile| tile.stamp())).collect()
         };
         let selection = document.selection.as_deref().cloned();
-        (List::of(document), document.layers.iter().map(stamps).collect(), selection)
+        (
+            size(document),
+            List::of(document),
+            document.layers.iter().map(stamps).collect(),
+            selection,
+        )
     }
 
     #[test]
@@ -386,7 +427,7 @@ mod tests {
         let mut document = Document::new(256, 256).unwrap();
         let mut history = History::default();
         paint(&mut document, &mut history, 1, 50);
-        let steps: [fn(&mut Document); 9] = [
+        let steps: [fn(&mut Document); 13] = [
             |document| document.new_layer(),
             |document| {
                 document.layers[1].tiles.set(2, Some(Tile::from_pixels(&[7; TILE * TILE])));
@@ -398,6 +439,13 @@ mod tests {
             |document| assert!(document.delete_layer()),
             |document| assert!(document.merge_down() || document.delete_layer()),
             |document| document.selection = None,
+            |document| *document = document.cropped([10, 20, 140, 90]),
+            |document| *document = document.resized(500, 300).unwrap(),
+            |document| document.new_layer(),
+            |document| {
+                document.delete_layer();
+                *document = document.cropped([0, 0, 1, 1]);
+            },
         ];
         let mut looks = vec![whole(&document)];
         for step in steps {

@@ -6,11 +6,12 @@
 #   speed.ps1 -Weaker     with 2 cores and 2 painting threads, to see what a weaker PC would do
 #   speed.ps1 -Layers 20    with so many layers, all of them full
 #   speed.ps1 -Move       moves the layer instead of drawing on it
+#   speed.ps1 -Adjust     changes brightness and colors of the layer all the time
 # Other programs that are busy make the numbers worse.
 param([int[]]$Brushes = @(10, 50, 200, 500, 1000), [string]$Picture = '3840x2160',
       [string]$Canvas = '4000x4000', [int]$Seconds = 4, [int]$Fps = 180, [switch]$Weaker,
       [ValidateSet('ink', 'soft', 'textured', 'pencil', 'own')][string]$Kind = 'ink',
-      [string]$Own, [string]$Program, [int]$Layers = 1, [switch]$Move)
+      [string]$Own, [string]$Program, [int]$Layers = 1, [switch]$Move, [switch]$Adjust)
 
 $ErrorActionPreference = 'Stop'
 $drawerRoot = Split-Path (Split-Path $PSScriptRoot)
@@ -18,12 +19,13 @@ $drawerRoot = Split-Path (Split-Path $PSScriptRoot)
 if (-not $Program) { $Program = Join-Path $drawerRoot 'build\gnu\release\Drawer.exe' }
 $report = Join-Path ([IO.Path]::GetTempPath()) "drawer-speed-$PID.txt"
 $busy = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average
-Write-Output ('Brush: ' + $(if ($Move) { 'none, a layer is moved' } else { $Kind }) + ', layers: ' + $Layers)
+Write-Output ('Brush: ' + $(if ($Move) { 'none, a layer is moved' } elseif ($Adjust) { 'none, colors are changed' } else { $Kind }) + ', layers: ' + $Layers)
 Write-Output ('Canvas {0}, picture {1}, {2} fps wanted, processor already {3:N0}% busy, {4}' -f $Canvas, $Picture, $Fps, $busy, $(if ($Weaker) { '2 cores' } else { '4 cores' }))
 Write-Output 'brush | fps | 99% gap | slowest | brush avg/99%/slowest | picture avg/99%/slowest | hand to picture avg/99%/slowest | finished on the graphics chip avg/99%/slowest'
 foreach ($brush in $Brushes) {
     $words = '--no-window', $Picture, '--speed-test', "`"$report`"", '--seconds', $Seconds, '--brush', $brush, '--canvas', $Canvas, '--kind', $Kind, '--layers', $Layers
     if ($Move) { $words += '--move' }
+    if ($Adjust) { $words += '--adjust' }
     if ($Own) { $words += '--own', "`"$Own`"" }
     if ($Fps) { $words += '--fps', $Fps } else { $words += '--unlimited' }
     if ($Weaker) { $words += '--threads', 2 }

@@ -1,7 +1,9 @@
 //! What the user does to a drawing, apart from strokes. All of it can be undone.
 
 use brush::{clear, fill};
-use canvas::{Alike, Blend, Document, Join, LayerInfo, Mask, flood};
+use canvas::{Alike, Blend, Document, Join, LayerInfo, Mask, TILE, flood};
+
+use crate::cropping::Frame;
 
 /// The color reaches so far under the edge of a line. Lines are soft there.
 const UNDER_LINES: usize = 2;
@@ -46,7 +48,14 @@ pub enum Edit {
     SelectAll,
     SelectNothing,
     InvertSelection,
+    /// Only this part stays.
+    Crop(Frame),
+    /// Everything gets bigger or smaller.
+    Resize([u32; 2]),
 }
+
+/// More than that for all layers together is too much for most computers.
+const MOST_BYTES: f64 = 2e9;
 
 impl Edit {
     /// If the same comes again right away, it belongs to the same step: a slider that moves, or
@@ -123,6 +132,17 @@ impl Edit {
             Self::InvertSelection => {
                 let new = selection.ok_or("Nothing is selected")?.inverted();
                 document.selection = (!new.is_empty()).then(|| new.into());
+            }
+            Self::Crop(frame) => *document = document.cropped(frame),
+            Self::Resize(size) if size == [width, height] => {}
+            Self::Resize([wide, high]) => {
+                let tiles: usize = document.layers.iter().map(|l| l.tiles.filled().count()).sum();
+                let ratio = |new: u32, old: u32| f64::from(new) / f64::from(old);
+                let bigger = ratio(wide, width) * ratio(high, height);
+                if (tiles * TILE * TILE * 4) as f64 * bigger > MOST_BYTES {
+                    return Err("That would need too much memory");
+                }
+                *document = document.resized(wide, high).map_err(|_| "That size is impossible")?;
             }
         }
         Ok(())

@@ -92,6 +92,15 @@ pub struct Piece {
 impl Piece {
     /// What is selected on the active layer, or all of it. `None` if there is nothing.
     pub fn lift(document: &Document) -> Option<Self> {
+        Self::take(document, split)
+    }
+
+    /// The same for something that stays where it is and only gets other colors.
+    pub fn lift_in_place(document: &Document) -> Option<Self> {
+        Self::take(document, cover_up)
+    }
+
+    fn take(document: &Document, split: Split) -> Option<Self> {
         let from = &document.active_layer().tiles;
         let filled: Vec<_> = from.filled().collect();
         let parts: Vec<_> = filled
@@ -218,6 +227,23 @@ fn around(places: &[[f64; 2]; 4]) -> [Range<f64>; 2] {
     })
 }
 
+type Split = fn(&Tile, &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>);
+
+/// Leaves everything that it can below what is lifted. Otherwise the paper would shine through
+/// along the edge of the selection, where a small picture mixes both sides.
+fn cover_up(tile: &Tile, cover: &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>) {
+    let (lifted, _) = split(tile, cover);
+    let mut rest = Tile::from_pixels(tile.pixels());
+    for (pixel, &cover) in Tile::change(&mut rest).iter_mut().zip(cover) {
+        // Something see-through would be seen twice.
+        if cover == 255 && *pixel >> 24 != 255 {
+            *pixel = 0;
+        }
+    }
+    let rest = (!rest.is_empty()).then_some(rest);
+    (lifted, rest)
+}
+
 /// Shares a tile between what is lifted and what stays.
 fn split(tile: &Tile, cover: &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>) {
     let (mut lifted, mut rest) = (Tile::empty(), Tile::empty());
@@ -244,9 +270,9 @@ fn filled_part(pixels: &TilePixels) -> Option<Bounds> {
 }
 
 /// Red, green and blue multiplied with alpha, then alpha. All from 0 to 1.
-type Color = [f32; 4];
+pub(crate) type Color = [f32; 4];
 
-fn color(pixel: u32) -> Color {
+pub(crate) fn color(pixel: u32) -> Color {
     let [r, g, b, alpha] = pixel_parts(pixel).map(|part| f32::from(part) / 255.0);
     [r * alpha, g * alpha, b * alpha, alpha]
 }
@@ -357,6 +383,27 @@ fn weights(at: f64) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nothing_shines_through_where_colors_change() {
+        let mut document = Document::new(128, 128).unwrap();
+        let mut tile = Tile::empty();
+        Tile::change(&mut tile).fill(0xff20_3040);
+        Tile::change(&mut tile)[..TILE].fill(0x8020_3040);
+        document.layers[0].tiles.set(0, Some(tile));
+        let corners = [[0.0, 0.0], [60.5, 0.0], [60.5, 128.0], [0.0, 128.0]];
+        document.selection = Some(Mask::polygon(128, 128, &corners).into());
+        let piece = Piece::lift_in_place(&document).unwrap();
+        let rest = piece.rest()[0].1.as_ref().unwrap().pixels();
+        let lifted = piece.tiles().get(0).unwrap().pixels();
+        let alpha = |pixels: &TilePixels, x: usize, y: usize| pixels[y * TILE + x] >> 24;
+        assert_eq!([50, 60, 61].map(|x| alpha(rest, x, 5)), [255; 3]);
+        assert_eq!([alpha(lifted, 50, 5), alpha(lifted, 61, 5)], [255, 0]);
+        assert!((120..136).contains(&alpha(lifted, 60, 5)));
+        // Half see-through paint is only once there.
+        assert_eq!([alpha(rest, 50, 0), alpha(lifted, 50, 0)], [0, 128]);
+        assert_eq!([alpha(rest, 61, 0), alpha(lifted, 61, 0)], [128, 0]);
+    }
+
     use super::*;
     use crate::tile::pixel;
 

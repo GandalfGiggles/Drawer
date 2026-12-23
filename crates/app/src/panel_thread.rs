@@ -9,7 +9,7 @@ use render::PanelPicture;
 
 use crate::maker::Maker;
 use crate::panels::{self, Facts};
-use crate::shared::{Rung, Shared, lock};
+use crate::shared::{Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
 
 /// Panels don't need to be quicker than any screen.
@@ -130,6 +130,9 @@ fn run(
         now.layers ^= settings.layers != before.layers;
         if settings.alike != before.alike {
             now.alike = settings.alike;
+        }
+        if settings.adjust != before.adjust && now.tool == Tool::Adjust {
+            now.adjust = settings.adjust;
         }
         if settings.frame_rate != before.frame_rate {
             now.frame_rate = settings.frame_rate;

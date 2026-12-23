@@ -7,11 +7,13 @@ use canvas::View;
 mod error;
 mod export;
 mod open;
+mod picture;
 mod save;
 
 pub use error::{OpenError, SaveError};
 pub use export::export;
 pub use open::{Opened, open};
+pub use picture::{PICTURES, is_drawing, open_picture};
 pub use save::{Saved, save};
 
 /// Written into every file. A file with a higher number comes from a newer Drawer.

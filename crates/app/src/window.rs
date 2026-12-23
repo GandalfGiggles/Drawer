@@ -4,7 +4,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use project::EXTENSION;
+use project::{EXTENSION, PICTURES};
 use render::Screen;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -231,6 +231,7 @@ impl Open {
                     ElementState::Released => self.crew.studio.button_up(button, at),
                 }
             }
+            WindowEvent::DroppedFile(path) => return self.crew.studio.dropped(path.clone()),
             WindowEvent::MouseWheel { delta, .. } => {
                 let [x, y] = match delta {
                     MouseScrollDelta::LineDelta(x, y) => [*x, *y].map(f64::from),
@@ -343,7 +344,7 @@ impl Open {
         // Otherwise these keys belong to questions and fields.
         let ends = |action: &Action| matches!(action, Action::PutDown | Action::PutBack);
         let action = keys::action(&key, code, self.modifiers)
-            .filter(|action| down && (!ends(action) || tool == Tool::Move));
+            .filter(|action| down && (!ends(action) || tool.has_end()));
         if let Some(action) = action {
             use Action::{Bigger, Redo, Smaller, Undo, ZoomIn, ZoomOut};
             let repeats = matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut);
@@ -370,7 +371,10 @@ impl Open {
             message => {
                 if matches!(
                     message,
-                    Message::SaveTo(_) | Message::ExportTo(_) | Message::OpenFrom(_)
+                    Message::SaveTo(_)
+                        | Message::ExportTo(_)
+                        | Message::OpenFrom(_)
+                        | Message::PlaceFrom(_)
                 ) {
                     self.asking = false;
                 }
@@ -386,7 +390,13 @@ impl Open {
                 Wish::Close => self.closing = true,
                 Wish::AskWhereToSave { name } => self.ask_where_to_save(name),
                 Wish::AskWhereToExport { name } => self.ask_where_to_export(name),
-                Wish::AskWhatToOpen => self.ask_what_to_open(),
+                Wish::AskWhatToOpen => {
+                    let endings = [&[EXTENSION], &PICTURES[..]].concat();
+                    self.ask_for_file("Drawings and pictures", &endings, Message::OpenFrom);
+                }
+                Wish::AskWhatToPlace => {
+                    self.ask_for_file("Pictures", &PICTURES, Message::PlaceFrom);
+                }
             }
         }
         if self.closing {
@@ -400,15 +410,15 @@ impl Open {
         }
     }
 
-    fn dialog(&self, kind: &str, ending: &str) -> rfd::AsyncFileDialog {
-        rfd::AsyncFileDialog::new().add_filter(kind, &[ending]).set_parent(&*self.window)
+    fn dialog(&self, kind: &str, endings: &[&str]) -> rfd::AsyncFileDialog {
+        rfd::AsyncFileDialog::new().add_filter(kind, endings).set_parent(&*self.window)
     }
 
     fn ask_where_to_save(&mut self, name: String) {
         if std::mem::replace(&mut self.asking, true) {
             return;
         }
-        let dialog = self.dialog("Drawer drawing", EXTENSION);
+        let dialog = self.dialog("Drawer drawing", &[EXTENSION]);
         let answer = dialog.set_file_name(format!("{name}.{EXTENSION}")).save_file();
         self.wait_for(answer, Message::SaveTo);
     }
@@ -417,17 +427,22 @@ impl Open {
         if std::mem::replace(&mut self.asking, true) {
             return;
         }
-        let dialog = self.dialog("PNG picture", "png");
+        let dialog = self.dialog("PNG picture", &["png"]);
         let answer = dialog.set_file_name(format!("{name}.png")).save_file();
         self.wait_for(answer, Message::ExportTo);
     }
 
-    fn ask_what_to_open(&mut self) {
+    fn ask_for_file(
+        &mut self,
+        kind: &str,
+        endings: &[&str],
+        message: fn(Option<std::path::PathBuf>) -> Message,
+    ) {
         if std::mem::replace(&mut self.asking, true) {
             return;
         }
-        let answer = self.dialog("Drawer drawing", EXTENSION).pick_file();
-        self.wait_for(answer, Message::OpenFrom);
+        let answer = self.dialog(kind, endings).pick_file();
+        self.wait_for(answer, message);
     }
 
     /// Asks on another thread, so that this one goes on.

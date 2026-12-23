@@ -45,6 +45,7 @@ pub struct Saved {
     /// then somebody else has changed or replaced it.
     pub(crate) id: i64,
     pub(crate) saves: i64,
+    pub(crate) size: [u32; 2],
     /// For each layer and place, the stamp of the tile.
     pub(crate) stamps: HashMap<(u32, usize), u64>,
 }
@@ -106,7 +107,8 @@ fn write_part(
     file.pragma_update(None, "application_id", APPLICATION)?;
     file.pragma_update(None, "user_version", FORMAT)?;
     let id = RandomState::new().build_hasher().finish() as i64;
-    let empty = Saved { path: path.to_owned(), id, saves: 0, stamps: HashMap::new() };
+    let size = [document.width(), document.height()];
+    let empty = Saved { path: path.to_owned(), id, saves: 0, size, stamps: HashMap::new() };
     let changes = file.transaction()?;
     changes.execute_batch(TABLES)?;
     let saved = write_changes(&changes, document, desk, &empty)?;
@@ -117,6 +119,10 @@ fn write_part(
 
 /// Writes only what has changed. `None`: this is not the file from the last time any more.
 fn update(document: &Document, desk: &Desk, last: &Saved) -> Result<Option<Saved>, SaveError> {
+    if last.size != [document.width(), document.height()] {
+        // Every tile has another place now.
+        return Ok(None);
+    }
     let Ok(mut file) = Connection::open_with_flags(&last.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
     else {
         return Ok(None);
@@ -218,7 +224,7 @@ fn write_changes(
 
     file.execute("DELETE FROM preview", [])?;
     file.execute("INSERT INTO preview VALUES (?1)", [small_picture(document)])?;
-    Ok(Saved { path: last.path.clone(), id: last.id, saves, stamps })
+    Ok(Saved { path: last.path.clone(), id: last.id, saves, size: last.size, stamps })
 }
 
 pub(crate) fn color_text([r, g, b]: [u8; 3]) -> String {

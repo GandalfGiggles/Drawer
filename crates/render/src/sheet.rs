@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 use bytemuck::Zeroable;
-use canvas::{Blend, LEVELS, Patch, Placement, TILE, View, level_place};
+use canvas::{Blend, LEVELS, Patch, Placement, Recolor, TILE, View, level_place};
 use wgpu::util::StagingBelt;
 
 /// The space around the drawing. Drawer blends in plain sRGB, as Photoshop does, so these are
@@ -35,7 +35,13 @@ struct Settings {
     piece_opacity: f32,
     /// 0 is no piece, then normal, multiply and screen.
     piece_blend: u32,
-    unused: u32,
+    recolor: u32,
+    crop: [f32; 4],
+    recolor_gains: [f32; 3],
+    recolor_power: f32,
+    recolor_mix: [[f32; 4]; 3],
+    recolor_contrast: f32,
+    unused: [f32; 3],
 }
 
 /// A circle as big as the brush, in pixels of the window.
@@ -66,6 +72,10 @@ pub struct Look {
     pub paper: [u8; 3],
     pub ring: Option<Ring>,
     pub lifted: Option<Lifted>,
+    /// Other colors for what was lifted.
+    pub recolor: Option<Recolor>,
+    /// Left, top, right and bottom of what stays bright.
+    pub crop: Option<[usize; 4]>,
 }
 
 /// Width, height, how often it was halved, and a byte for each pixel. `Mask::picture` makes it.
@@ -306,6 +316,7 @@ impl Sheet {
             ring_radius: ring.radius,
             // It is not at its place any more while something is moved.
             selection_step: if look.lifted.is_some() { 0.0 } else { picture.selection_step as f32 },
+            crop: look.crop.unwrap_or_default().map(|side| side as f32),
             ..piece_settings(look)
         };
         queue.write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
@@ -337,6 +348,14 @@ fn piece_settings(look: &Look) -> Settings {
     let (start, right, down) = (back([0.0; 2]), back([1.0, 0.0]), back([0.0, 1.0]));
     let turn = [right[0] - start[0], right[1] - start[1], down[0] - start[0], down[1] - start[1]];
     let bounds = [0, 1, 2, 3].map(|i| (bounds[i] as f64 - first[i % 2]) as f32);
+    let nothing = look.recolor.map_or(nothing, |recolor| Settings {
+        recolor: 1,
+        recolor_gains: recolor.gains,
+        recolor_power: recolor.power,
+        recolor_mix: recolor.mix.map(|[r, g, b]| [r, g, b, 0.0]),
+        recolor_contrast: recolor.contrast,
+        ..nothing
+    });
     let smaller = placement.scale[0].abs().min(placement.scale[1].abs());
     Settings {
         piece_turn: turn.map(|v| v as f32),

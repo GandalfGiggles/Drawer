@@ -7,11 +7,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use brush::{Brush, Stroke};
-use canvas::{Around, Change, Document, History, Patch, Piece, Placement, Tile, look_changes};
+use canvas::{
+    Adjust, Around, Change, Document, History, Patch, Piece, Placement, Tile, look_changes,
+};
 use input::StrokePoint;
 use rayon::prelude::*;
 use render::{Lifted, Part};
 
+use crate::cropping;
 use crate::edit::{Edit, can_paint};
 use crate::shared::{Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
@@ -57,6 +60,14 @@ pub enum Job {
     Lift,
     /// Puts it down there, or back to where it was.
     Land(Option<Placement>),
+    /// Lifts what will get other colors.
+    LiftColors,
+    /// Ends that, with these colors or without any change.
+    Adjust(Option<Adjust>),
+    /// Begins to crop: at the selection, if there is one.
+    Crop,
+    /// The picture becomes a layer with this name.
+    Place(Box<Document>, String),
     /// Another drawing.
     Start(Box<Document>),
     Copy(WithCopy),
@@ -209,23 +220,37 @@ impl Painter {
                 }
                 self.show_status();
             }
-            Job::Lift => self.lift(),
-            Job::Land(placement) => self.land(placement),
+            Job::Lift => self.lift(Piece::lift),
+            Job::LiftColors => self.lift(Piece::lift_in_place),
+            Job::Land(placement) => self.land(|piece, document| {
+                if let Some(placement) = placement {
+                    piece.land(document, placement);
+                }
+            }),
+            Job::Adjust(adjust) => self.land(|_, document| {
+                if let Some(adjust) = adjust {
+                    canvas::adjust(document, &adjust);
+                }
+            }),
+            Job::Crop => {
+                let size = [self.document.width(), self.document.height()];
+                let selected = self.document.selection.as_ref().and_then(|mask| mask.bounds());
+                let frame = selected.unwrap_or(cropping::everything(size));
+                if lock(&self.shared.settings).tool == Tool::Crop {
+                    lock(&self.shared.show).crop = Some(frame);
+                    self.shared.bell.ring(Rung::Once);
+                }
+            }
+            Job::Place(picture, name) => self.step(None, |document| {
+                document.place(&picture, name);
+                Ok(())
+            }),
             Job::Start(document) => {
                 (self.stroke, self.floating, self.series) = (None, None, None);
                 self.document = *document;
                 self.history = History::default();
                 self.around = Around::new(&self.document);
-                let layers = &self.document.layers;
-                let filled = |&index: &usize| layers.iter().any(|l| l.tiles.get(index).is_some());
-                let all = (0..layers[0].tiles.len()).rev().filter(filled);
-                self.waiting = all.map(|index| (Part::Drawing, index)).collect();
-                let size = [self.document.width(), self.document.height()];
-                let mut fresh = lock(&self.shared.fresh);
-                fresh.patches.clear();
-                fresh.started = Some(size);
-                (fresh.lift, fresh.selection, fresh.floats) = (None, None, None);
-                drop(fresh);
+                self.show_all(None);
                 self.publish();
             }
             Job::Copy(with_copy) => {
@@ -273,10 +298,18 @@ impl Painter {
     }
 
     fn edit(&mut self, edit: Edit) {
+        self.step(edit.series(), |document| edit.run(document));
+    }
+
+    /// Does something that can be undone.
+    fn step(
+        &mut self,
+        series: Option<(u8, u32)>,
+        what: impl FnOnce(&mut Document) -> Result<(), &'static str> + Send,
+    ) {
         self.finish();
         let before = self.document.clone();
-        let series = edit.series();
-        if let Err(problem) = self.workers.install(|| edit.run(&mut self.document)) {
+        if let Err(problem) = self.workers.install(|| what(&mut self.document)) {
             self.shared.note(problem);
         }
         if let Some(change) = Change::between(&before, &self.document) {
@@ -297,10 +330,32 @@ impl Painter {
 
     fn show_changes(&mut self, before: &Document) {
         self.around = Around::new(&self.document);
-        let changed = look_changes(before, &self.document);
-        self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+        let size = [self.document.width(), self.document.height()];
+        if size == [before.width(), before.height()] {
+            let changed = look_changes(before, &self.document);
+            self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+        } else {
+            // The old picture stays until the new one is complete.
+            self.show_all(Some(false));
+            let mut show = lock(&self.shared.show);
+            (show.size, show.fitted) = (size, true);
+            show.refit();
+        }
         self.show_selection(before);
         while self.show_waiting() {}
+    }
+
+    /// Another drawing, or another size.
+    fn show_all(&mut self, floats: Option<bool>) {
+        let layers = &self.document.layers;
+        let filled = |&index: &usize| layers.iter().any(|l| l.tiles.get(index).is_some());
+        let all = (0..layers[0].tiles.len()).rev().filter(filled);
+        self.waiting = all.map(|index| (Part::Drawing, index)).collect();
+        let mut fresh = lock(&self.shared.fresh);
+        fresh.patches.clear();
+        fresh.started = Some([self.document.width(), self.document.height()]);
+        (fresh.lift, fresh.selection, fresh.floats) = (None, None, floats);
+        fresh.more = !self.waiting.is_empty();
     }
 
     fn show_selection(&self, before: &Document) {
@@ -318,15 +373,15 @@ impl Painter {
 
     // Something that is moved
 
-    fn lift(&mut self) {
+    fn lift(&mut self, how: fn(&Document) -> Option<Piece>) {
         self.finish();
         if self.floating.is_some() {
             return;
         }
         let document = &self.document;
         let piece = can_paint(document).and_then(|()| {
-            let piece = self.workers.install(|| Piece::lift(document));
-            piece.ok_or("There is nothing to move on this layer")
+            let piece = self.workers.install(|| how(document));
+            piece.ok_or("There is nothing on this layer, or not in the selection")
         });
         let piece = match piece {
             Ok(piece) => piece,
@@ -378,13 +433,11 @@ impl Painter {
         })
     }
 
-    fn land(&mut self, placement: Option<Placement>) {
+    fn land(&mut self, how: impl FnOnce(&Piece, &mut Document) + Send) {
         lock(&self.shared.show).lifted = None;
         if let Some(floating) = self.floating.take() {
             let before = self.document.clone();
-            if let Some(placement) = placement {
-                self.workers.install(|| floating.piece.land(&mut self.document, placement));
-            }
+            self.workers.install(|| how(&floating.piece, &mut self.document));
             if let Some(change) = Change::between(&before, &self.document) {
                 self.history.push(change);
                 self.series = None;

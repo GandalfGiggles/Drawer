@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod crew;
+mod cropping;
 mod demo;
 mod display;
 mod edit;
