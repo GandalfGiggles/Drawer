@@ -9,8 +9,9 @@ use wgpu::CurrentSurfaceTexture as Next;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+use crate::lines::{LinePainter, Lines};
 use crate::pace::FrameRate;
-use crate::sheet::{Look, Sheet};
+use crate::sheet::{Look, Part, SelectionPicture, Sheet};
 
 /// Frames that may wait for the screen. More of them would only add lag.
 const WAITING_FRAMES: u32 = 1;
@@ -46,6 +47,7 @@ pub struct Screen {
     device: wgpu::Device,
     queue: wgpu::Queue,
     sheet: Sheet,
+    lines: LinePainter,
     panels: Renderer,
     needs_configure: bool,
 }
@@ -68,8 +70,13 @@ pub struct PanelPicture {
 pub struct News {
     /// Another drawing has this size.
     pub started: Option<[u32; 2]>,
-    /// Column, row and pixels of changed tiles.
-    pub patches: Vec<([u32; 2], Patch)>,
+    /// Space is needed for something that is lifted: its size, and whether layers are above it.
+    /// Nothing inside: not any more.
+    pub lift: Option<Option<([u32; 2], bool)>>,
+    /// The new selection, as `Mask::picture` makes it. Nothing inside: there is none now.
+    pub selection: Option<Option<SelectionPicture>>,
+    /// Which picture, column, row and pixels of changed tiles.
+    pub patches: Vec<(Part, [u32; 2], Patch)>,
     /// Pictures that the panels need, such as letters.
     pub textures: Vec<egui::TexturesDelta>,
 }
@@ -147,6 +154,7 @@ impl Screen {
         };
         let panels = Renderer::new(&device, config.format, RendererOptions::default());
         let sheet = Sheet::new(&device, config.format);
+        let lines = LinePainter::new(&device, config.format);
         Ok(Self {
             instance,
             adapter,
@@ -155,6 +163,7 @@ impl Screen {
             device,
             queue,
             sheet,
+            lines,
             panels,
             needs_configure: false,
         })
@@ -254,7 +263,14 @@ impl Screen {
     }
 
     /// Draws everything and hands the picture to the screen.
-    pub fn finish(&mut self, frame: Frame, news: News, look: &Look, panels: &PanelPicture) {
+    pub fn finish(
+        &mut self,
+        frame: Frame,
+        news: News,
+        look: &Look,
+        lines: &Lines,
+        panels: &PanelPicture,
+    ) {
         for delta in &news.textures {
             for (id, changes) in &delta.set {
                 for change in changes {
@@ -262,9 +278,7 @@ impl Screen {
                 }
             }
         }
-        if let Some(size) = news.started {
-            self.sheet.start(&self.device, size);
-        }
+        self.start_news(news.started, news.lift, news.selection);
         let size = self.size();
         let area =
             ScreenDescriptor { size_in_pixels: size, pixels_per_point: panels.pixels_per_point };
@@ -290,6 +304,7 @@ impl Screen {
             })
             .forget_lifetime();
         self.sheet.draw(&self.queue, &mut pass, look, size);
+        self.lines.draw(&self.device, &mut pass, lines, size);
         self.panels.render(&mut pass, shapes, &area);
         drop(pass);
 
@@ -304,7 +319,35 @@ impl Screen {
         }
     }
 
-    /// Waits until the graphics chip is done, for tests.
+    fn start_news(
+        &mut self,
+        started: Option<[u32; 2]>,
+        lift: Option<Option<([u32; 2], bool)>>,
+        selection: Option<Option<SelectionPicture>>,
+    ) {
+        if let Some(size) = started {
+            self.sheet.start(&self.device, size);
+        }
+        if let Some(lift) = lift {
+            self.sheet.lift(&self.device, lift);
+        }
+        if let Some(selection) = selection {
+            self.sheet.select(&self.device, &self.queue, selection);
+        }
+    }
+
+    /// Brings news about the drawing over, but shows no new picture. Waits until that is done, so
+    /// that much of it needs little memory. News about the panels don't belong in here.
+    pub fn bring(&mut self, news: News) {
+        let News { started, lift, selection, patches, .. } = news;
+        self.start_news(started, lift, selection);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.sheet.update(&mut encoder, patches);
+        self.queue.submit([encoder.finish()]);
+        self.wait();
+    }
+
+    /// Waits until the graphics chip is done.
     pub fn wait(&self) {
         if let Err(problem) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
             eprintln!("The graphics chip does not answer: {problem}");

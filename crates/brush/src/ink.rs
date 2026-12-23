@@ -81,6 +81,28 @@ fast! {
 }
 
 fast! {
+    /// Colors only what is there already. How see-through it is stays the same.
+    pub fn put_on_paint(
+        new: &mut [u32],
+        old: &[u32],
+        cover: &[f32],
+        opacity: f32,
+        color: [f32; 3],
+    ) {
+        let part = |pixel: u32, at: u32| ((pixel >> at) & 255) as i32 as f32;
+        let round = |value: f32| (value + 8_388_608.0).to_bits() & 255;
+        for ((new, &old), &cover) in new.iter_mut().zip(old).zip(cover) {
+            let much = cover * opacity;
+            let [r, g, b] = [part(old, 0), part(old, 8), part(old, 16)];
+            let mixed = round(r + (color[0] - r) * much)
+                | round(g + (color[1] - g) * much) << 8
+                | round(b + (color[2] - b) * much) << 16;
+            *new = if old >> 24 == 0 { old } else { mixed | old & 0xff00_0000 };
+        }
+    }
+}
+
+fast! {
     /// Takes old pixels away, as much as `cover` says. Below is the paper again.
     pub fn take_away(new: &mut [u32], old: &[u32], cover: &[f32], opacity: f32) {
         for ((new, &old), &cover) in new.iter_mut().zip(old).zip(cover) {

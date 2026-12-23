@@ -1,0 +1,372 @@
+//! Which pixels are meant: a selection, or what a fill reached.
+
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+use crate::tile::TILE;
+
+const FULL: u8 = 255;
+
+/// The part of a mask over one tile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cover {
+    Nothing,
+    Full,
+    /// For each pixel from 0 to 255.
+    Part(Arc<[u8]>),
+}
+
+impl Cover {
+    pub fn at(&self, pixel: usize) -> u8 {
+        match self {
+            Self::Nothing => 0,
+            Self::Full => FULL,
+            Self::Part(pixels) => pixels[pixel],
+        }
+    }
+
+    fn new(pixels: Vec<u8>) -> Self {
+        match pixels[0] {
+            0 if pixels.iter().all(|&pixel| pixel == 0) => Self::Nothing,
+            FULL if pixels.iter().all(|&pixel| pixel == FULL) => Self::Full,
+            _ => Self::Part(pixels.into()),
+        }
+    }
+}
+
+/// How a new selection goes together with the one that was there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Replace,
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mask {
+    width: usize,
+    height: usize,
+    tiles: Vec<Cover>,
+}
+
+impl Mask {
+    pub fn everything(width: u32, height: u32) -> Self {
+        let [width, height] = [width, height].map(|side| side as usize);
+        let count = width.div_ceil(TILE) * height.div_ceil(TILE);
+        Self { width, height, tiles: vec![Cover::Full; count] }
+    }
+
+    pub fn nothing(width: u32, height: u32) -> Self {
+        let mut mask = Self::everything(width, height);
+        mask.tiles.fill(Cover::Nothing);
+        mask
+    }
+
+    /// `row` gets the number of a row, and writes what is covered in it.
+    fn from_rows(
+        width: u32,
+        height: u32,
+        rows: std::ops::Range<usize>,
+        mut row: impl FnMut(usize, &mut [u8]),
+    ) -> Self {
+        let mut mask = Self::nothing(width, height);
+        let across = mask.across();
+        // One row of tiles at a time, so that a huge drawing needs little memory.
+        for down in rows.start / TILE..rows.end.div_ceil(TILE) {
+            let mut band = vec![0; across * TILE * TILE];
+            for y in rows.start.max(down * TILE)..rows.end.min((down + 1) * TILE) {
+                row(y, &mut band[(y - down * TILE) * across * TILE..][..across * TILE]);
+            }
+            for column in 0..across {
+                let part = (0..TILE)
+                    .flat_map(|y| &band[y * across * TILE + column * TILE..][..TILE])
+                    .copied();
+                mask.tiles[down * across + column] = Cover::new(part.collect());
+            }
+        }
+        mask
+    }
+
+    /// Everything inside of a line around it, in pixels of the drawing. The edge is soft by one
+    /// pixel.
+    pub fn polygon(width: u32, height: u32, corners: &[[f64; 2]]) -> Self {
+        /// Each row of pixels is looked at so many times.
+        const FINE: usize = 4;
+        let top = corners.iter().map(|corner| corner[1]).fold(f64::MAX, f64::min);
+        let bottom = corners.iter().map(|corner| corner[1]).fold(f64::MIN, f64::max);
+        let rows = top.floor().clamp(0.0, height.into()) as usize
+            ..bottom.ceil().clamp(0.0, height.into()) as usize;
+        if corners.len() < 3 || rows.is_empty() {
+            return Self::nothing(width, height);
+        }
+        // Where the line crosses the middle of each fine row, and whether it goes down there.
+        let mut crossings: Vec<Vec<(f64, i32)>> = vec![Vec::new(); rows.len() * FINE];
+        for (i, &from) in corners.iter().enumerate() {
+            let to = corners[(i + 1) % corners.len()];
+            let (high, low, down) = if from[1] < to[1] { (from, to, 1) } else { (to, from, -1) };
+            let fine = |y: f64| {
+                let row = ((y - rows.start as f64) * FINE as f64 - 0.5).ceil();
+                row.clamp(0.0, crossings.len() as f64) as usize
+            };
+            let (first, end) = (fine(high[1]), fine(low[1]));
+            for (row, crossings) in (first..end).zip(&mut crossings[first..end]) {
+                let y = rows.start as f64 + (row as f64 + 0.5) / FINE as f64;
+                let x = high[0] + (low[0] - high[0]) * (y - high[1]) / (low[1] - high[1]);
+                crossings.push((x, down));
+            }
+        }
+        let most = f64::from(width);
+        let mut sums = vec![0.0f32; width as usize];
+        Self::from_rows(width, height, rows.clone(), |y, row| {
+            sums.fill(0.0);
+            for crossings in &mut crossings[(y - rows.start) * FINE..][..FINE] {
+                crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut around = 0;
+                for two in crossings.windows(2) {
+                    around += two[0].1;
+                    if around != 0 {
+                        let [from, to] = [two[0].0, two[1].0].map(|x| x.clamp(0.0, most));
+                        add_span(&mut sums, from, to);
+                    }
+                }
+            }
+            for (to, sum) in row.iter_mut().zip(&sums) {
+                *to = (sum * (255.0 / FINE as f32)).round().min(255.0) as u8;
+            }
+        })
+    }
+
+    /// `cover` says for every pixel in these rows how much it belongs to the mask.
+    pub(crate) fn from_covers(
+        width: u32,
+        height: u32,
+        rows: std::ops::Range<usize>,
+        cover: impl Fn(usize, usize) -> u8,
+    ) -> Self {
+        Self::from_rows(width, height, rows, |y, row| {
+            for (x, to) in row[..width as usize].iter_mut().enumerate() {
+                *to = cover(x, y);
+            }
+        })
+    }
+
+    /// `inside` says for every pixel whether it belongs to the mask. It is asked row by row.
+    pub fn from_pixels(width: u32, height: u32, inside: impl Fn(usize, usize) -> bool) -> Self {
+        let all = 0..height as usize;
+        Self::from_covers(width, height, all, |x, y| if inside(x, y) { FULL } else { 0 })
+    }
+
+    pub fn across(&self) -> usize {
+        self.width.div_ceil(TILE)
+    }
+
+    /// The tiles have the same numbers as those of the drawing.
+    pub fn tile(&self, index: usize) -> &Cover {
+        &self.tiles[index]
+    }
+
+    pub fn at(&self, x: usize, y: usize) -> u8 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        self.tiles[y / TILE * self.across() + x / TILE].at(y % TILE * TILE + x % TILE)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bounds().is_none()
+    }
+
+    /// Left, top, right and bottom of what is covered. The last two are just outside.
+    pub fn bounds(&self) -> Option<[usize; 4]> {
+        let mut bounds: Option<[usize; 4]> = None;
+        for (index, cover) in self.tiles.iter().enumerate() {
+            let [left, top] = [index % self.across() * TILE, index / self.across() * TILE];
+            let [mut l, mut t, mut r, mut b] = [TILE, TILE, 0, 0];
+            match cover {
+                Cover::Nothing => continue,
+                Cover::Full => [l, t, r, b] = [0, 0, TILE, TILE],
+                Cover::Part(pixels) => {
+                    for (i, _) in pixels.iter().enumerate().filter(|(_, pixel)| **pixel != 0) {
+                        let (x, y) = (i % TILE, i / TILE);
+                        (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+                    }
+                }
+            }
+            let [r, b] = [(left + r).min(self.width), (top + b).min(self.height)];
+            let part = [left + l, top + t, r, b];
+            // Beyond the edge of the drawing is nothing.
+            if part[0] < r && part[1] < b {
+                bounds = Some(bounds.map_or(part, |old| {
+                    [old[0].min(part[0]), old[1].min(part[1]), old[2].max(r), old[3].max(b)]
+                }));
+            }
+        }
+        bounds
+    }
+
+    fn with(&self, other: &Self, one: impl Fn(u8, u8) -> u8) -> Self {
+        let tiles = self.tiles.iter().zip(&other.tiles).map(|(a, b)| {
+            match (a, b) {
+                (Cover::Part(_), _) | (_, Cover::Part(_)) => {
+                    Cover::new((0..TILE * TILE).map(|i| one(a.at(i), b.at(i))).collect())
+                }
+                // Both are the same everywhere.
+                _ => match one(a.at(0), b.at(0)) {
+                    0 => Cover::Nothing,
+                    _ => Cover::Full,
+                },
+            }
+        });
+        Self { tiles: tiles.collect(), ..*self }
+    }
+
+    pub fn joined(old: Option<&Self>, new: Self, join: Join) -> Self {
+        match (old, join) {
+            (Some(old), Join::Add) => old.with(&new, u8::max),
+            (Some(old), Join::Remove) => old.with(&new, |old, new| old.min(FULL - new)),
+            (None, Join::Remove) => new.with(&new, |_, _| 0),
+            _ => new,
+        }
+    }
+
+    /// Only what is in both.
+    pub fn within(&self, other: &Self) -> Self {
+        self.with(other, |a, b| (u32::from(a) * u32::from(b)).div_ceil(255) as u8)
+    }
+
+    pub fn inverted(&self) -> Self {
+        self.with(self, |old, _| FULL - old)
+    }
+
+    /// Bigger by so many pixels to every side.
+    pub fn grown(&self, by: usize) -> Self {
+        let Some([left, top, right, bottom]) = self.bounds() else { return self.clone() };
+        if by == 0 {
+            return self.clone();
+        }
+        let [left, top] = [left, top].map(|side| side.saturating_sub(by));
+        let (right, bottom) = ((right + by).min(self.width), (bottom + by).min(self.height));
+        let (wide, high) = (right - left, bottom - top);
+        // First to the sides, then up and down.
+        let mut sideways = vec![0u8; wide * high];
+        for y in 0..high {
+            let row = &mut sideways[y * wide..][..wide];
+            let old: Vec<u8> = (0..wide).map(|x| self.at(left + x, top + y)).collect();
+            for (x, to) in row.iter_mut().enumerate() {
+                let near = &old[x.saturating_sub(by)..(x + by + 1).min(wide)];
+                *to = near.iter().copied().max().unwrap_or(0);
+            }
+        }
+        let [width, height] = [self.width, self.height].map(|side| side as u32);
+        Self::from_rows(width, height, top..bottom, |y, row| {
+            let y = y - top;
+            for near in y.saturating_sub(by)..(y + by + 1).min(high) {
+                let near = &sideways[near * wide..][..wide];
+                for (to, near) in row[left..right].iter_mut().zip(near) {
+                    *to = (*to).max(*near);
+                }
+            }
+        })
+    }
+
+    /// For the graphics chip: a picture with a byte for each pixel, made smaller by a power of
+    /// two if a side is longer than `most`. Returns width, height and how often it was halved.
+    pub fn picture(&self, most: usize) -> (u32, u32, u32, Vec<u8>) {
+        let halved = (0..).find(|n| self.width.max(self.height) >> n <= most).unwrap_or(0);
+        let (step, half) = (1 << halved, (1 << halved) / 2);
+        let [width, height] = [self.width, self.height].map(|side| side.div_ceil(step));
+        let mut picture = vec![0; width * height];
+        picture.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+            let y = (y * step + half).min(self.height - 1);
+            for (x, to) in row.iter_mut().enumerate() {
+                *to = self.at((x * step + half).min(self.width - 1), y);
+            }
+        });
+        (width as u32, height as u32, halved, picture)
+    }
+}
+
+/// Covers a row from one place to another, with parts of pixels at the ends.
+fn add_span(row: &mut [f32], from: f64, to: f64) {
+    if to <= from {
+        return;
+    }
+    let (first, last) = (from as usize, (to.ceil() as usize).min(row.len()));
+    for (x, sum) in row.iter_mut().enumerate().take(last).skip(first) {
+        *sum += (to.min(x as f64 + 1.0) - from.max(x as f64)) as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square([left, top, right, bottom]: [f64; 4]) -> Mask {
+        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        Mask::polygon(300, 200, &corners)
+    }
+
+    fn area(mask: &Mask) -> f64 {
+        let pixels = (0..200).flat_map(|y| (0..300).map(move |x| (x, y)));
+        pixels.map(|(x, y)| f64::from(mask.at(x, y)) / 255.0).sum()
+    }
+
+    #[test]
+    fn squares_are_exact() {
+        let mask = square([10.0, 20.0, 150.0, 140.0]);
+        assert_eq!(mask.bounds(), Some([10, 20, 150, 140]));
+        assert_eq!(area(&mask), 140.0 * 120.0);
+        assert_eq!([mask.at(10, 20), mask.at(9, 20), mask.at(149, 139)], [255, 0, 255]);
+        // Half pixels are half covered. Beside the drawing is nothing.
+        assert_eq!(square([10.5, 20.0, 20.0, 30.0]).at(10, 25), 128);
+        assert_eq!(
+            square([-50.0, -50.0, 900.0, 900.0]),
+            Mask::everything(300, 200).within(&square([0.0, 0.0, 300.0, 200.0]))
+        );
+        assert!(square([400.0, 20.0, 500.0, 30.0]).is_empty());
+        assert!(Mask::polygon(300, 200, &[[1.0, 1.0], [50.0, 50.0]]).is_empty());
+    }
+
+    #[test]
+    fn any_direction_and_crossing_lines_work() {
+        let triangle = [[20.0, 20.0], [120.0, 20.0], [20.0, 120.0]];
+        let there = Mask::polygon(300, 200, &triangle);
+        assert!((area(&there) - 5000.0).abs() < 10.0);
+        let back: Vec<_> = triangle.into_iter().rev().collect();
+        assert_eq!(there, Mask::polygon(300, 200, &back));
+        // Twice around is still inside.
+        let twice: Vec<_> = triangle.iter().chain(&triangle).copied().collect();
+        assert_eq!(there, Mask::polygon(300, 200, &twice));
+    }
+
+    #[test]
+    fn selections_go_together() {
+        let (a, b) = (square([10.0, 10.0, 60.0, 60.0]), square([40.0, 10.0, 90.0, 60.0]));
+        let join = |how| area(&Mask::joined(Some(&a), b.clone(), how));
+        assert_eq!(join(Join::Replace), 2500.0);
+        assert_eq!(join(Join::Add), 4000.0);
+        assert_eq!(join(Join::Remove), 1500.0);
+        assert!(Mask::joined(None, b.clone(), Join::Remove).is_empty());
+        assert_eq!(area(&a.within(&b)), 1000.0);
+        assert_eq!(area(&a.inverted()), 300.0 * 200.0 - 2500.0);
+        assert_eq!(a.inverted().inverted(), a);
+    }
+
+    #[test]
+    fn masks_grow() {
+        let mask = square([126.0, 0.0, 130.0, 5.0]).grown(3);
+        assert_eq!((mask.bounds(), area(&mask)), (Some([123, 0, 133, 8]), 80.0));
+        assert!(Mask::nothing(300, 200).grown(5).is_empty());
+    }
+
+    #[test]
+    fn pictures_get_smaller() {
+        let mask = square([0.0, 0.0, 150.0, 200.0]);
+        let (width, height, halved, picture) = mask.picture(300);
+        assert_eq!((width, height, halved, picture.len()), (300, 200, 0, 60_000));
+        let (width, height, halved, picture) = mask.picture(100);
+        assert_eq!((width, height, halved), (75, 50, 2));
+        assert_eq!((picture[0], picture[74]), (255, 0));
+    }
+}

@@ -1,16 +1,19 @@
 //! The painter has the drawing and works on its own thread. Nothing else can slow a line down.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use brush::{Brush, Stroke};
-use canvas::{Document, History, Patch};
+use canvas::{Around, Change, Document, History, Patch, Piece, Placement, Tile, look_changes};
 use input::StrokePoint;
 use rayon::prelude::*;
+use render::{Lifted, Part};
 
-use crate::shared::{Rung, Shared, lock};
+use crate::edit::{Edit, can_paint};
+use crate::shared::{Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
 
 /// Tiles that are made ready at a time after opening a drawing.
@@ -19,6 +22,10 @@ const AT_ONCE: usize = 64;
 const MOST_WAITING: usize = 512;
 
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
+/// Whoever moves a slider again after so long, begins another step.
+const SAME_STEP: Duration = Duration::from_millis(900);
+/// The longest side of the picture of a selection.
+const SELECTION_SIDE: usize = 4096;
 
 /// What to do with a copy of the drawing and the number of its state.
 type WithCopy = Box<dyn FnOnce(Document, u64) + Send>;
@@ -43,6 +50,13 @@ pub enum Job {
     Pick([f64; 2]),
     Undo,
     Redo,
+    Edit(Edit),
+    /// Draws on this layer from now on.
+    Activate(u32),
+    /// Takes up what is selected on the active layer, to move it.
+    Lift,
+    /// Puts it down there, or back to where it was.
+    Land(Option<Placement>),
     /// Another drawing.
     Start(Box<Document>),
     Copy(WithCopy),
@@ -64,10 +78,21 @@ pub fn start(
             .expect("threads can be started");
         let document = Document::new(1, 1).expect("a possible size");
         let history = History::default();
-        let (stroke, waiting, hand) = (None, Vec::new(), None);
-        let finished = 0;
-        let mut painter =
-            Painter { shared, tell, workers, document, history, stroke, waiting, hand, finished };
+        let around = Around::new(&document);
+        let mut painter = Painter {
+            shared,
+            tell,
+            workers,
+            document,
+            history,
+            around,
+            stroke: None,
+            floating: None,
+            waiting: Vec::new(),
+            hand: None,
+            series: None,
+            finished: 0,
+        };
         painter.work(&jobs);
     });
     (sender, thread.expect("threads can be started"))
@@ -86,12 +111,25 @@ struct Painter {
     workers: rayon::ThreadPool,
     document: Document,
     history: History,
+    /// The layers around the active one.
+    around: Around,
     stroke: Option<Stroke>,
-    /// Tiles that the display has not got yet.
-    waiting: Vec<usize>,
+    floating: Option<Floating>,
+    /// Tiles that the display has not got yet. They are taken from the end.
+    waiting: Vec<(Part, usize)>,
     /// When the hand made the newest point of the stroke.
     hand: Option<Instant>,
+    /// What the last step was, if it can go on, and when.
+    series: Option<((u8, u32), Instant)>,
     finished: u64,
+}
+
+/// Something that is moved. The drawing itself does not change until it lands.
+struct Floating {
+    piece: Piece,
+    first_tile: [usize; 2],
+    /// How the tiles look that it was taken from.
+    rest: HashMap<usize, Option<Arc<Tile>>>,
 }
 
 impl Painter {
@@ -126,6 +164,12 @@ impl Painter {
         match job {
             Job::Down { brush, point, at } => {
                 self.finish();
+                let locked = self.document.active_layer().info.locked && brush.erases;
+                let problem = locked.then_some("This layer is locked");
+                if let Some(problem) = can_paint(&self.document).err().or(problem) {
+                    self.shared.note(problem);
+                    return;
+                }
                 self.stroke = Some(Stroke::new(&self.document, brush, point));
                 self.hand = Some(at);
             }
@@ -150,27 +194,37 @@ impl Painter {
                 drop(settings);
                 self.shared.refresh_panels();
             }
-            Job::Undo => {
+            Job::Undo => self.change(|painter| {
+                painter.history.undo(&mut painter.document);
+            }),
+            Job::Redo => self.change(|painter| {
+                painter.history.redo(&mut painter.document);
+            }),
+            Job::Edit(edit) => self.edit(edit),
+            Job::Activate(id) => {
                 self.finish();
-                let changed = self.history.undo(&mut self.document);
-                self.after_history(changed);
+                if let Some(place) = self.document.place_of(id) {
+                    self.document.active = place;
+                    self.around = Around::new(&self.document);
+                }
+                self.show_status();
             }
-            Job::Redo => {
-                self.finish();
-                let changed = self.history.redo(&mut self.document);
-                self.after_history(changed);
-            }
+            Job::Lift => self.lift(),
+            Job::Land(placement) => self.land(placement),
             Job::Start(document) => {
-                self.stroke = None;
+                (self.stroke, self.floating, self.series) = (None, None, None);
                 self.document = *document;
                 self.history = History::default();
-                let tiles = &self.document.layers[self.document.active].tiles;
-                self.waiting = tiles.filled().map(|(index, _)| index).collect();
-                self.waiting.reverse(); // They are taken from the end.
+                self.around = Around::new(&self.document);
+                let layers = &self.document.layers;
+                let filled = |&index: &usize| layers.iter().any(|l| l.tiles.get(index).is_some());
+                let all = (0..layers[0].tiles.len()).rev().filter(filled);
+                self.waiting = all.map(|index| (Part::Drawing, index)).collect();
                 let size = [self.document.width(), self.document.height()];
                 let mut fresh = lock(&self.shared.fresh);
                 fresh.patches.clear();
                 fresh.started = Some(size);
+                (fresh.lift, fresh.selection, fresh.floats) = (None, None, None);
                 drop(fresh);
                 self.publish();
             }
@@ -185,11 +239,12 @@ impl Painter {
     fn draw(&mut self) -> bool {
         let Some(stroke) = &mut self.stroke else { return false };
         let begun = Instant::now();
-        let patches = self.workers.install(|| stroke.draw(&mut self.document));
+        let patches = self.workers.install(|| stroke.draw(&mut self.document, &self.around));
         if patches.is_empty() {
             return false;
         }
         let hand = self.hand.take();
+        let patches = patches.into_iter().map(|(i, patch)| (Part::Drawing, i, patch)).collect();
         self.hand_over(patches, hand, begun);
         true
     }
@@ -203,13 +258,145 @@ impl Painter {
             && let Some(change) = stroke.into_change(&mut self.document)
         {
             self.history.push(change);
+            self.series = None;
         }
     }
 
-    fn after_history(&mut self, changed: Option<(u32, Vec<usize>)>) {
-        if let Some((_, tiles)) = changed {
-            self.waiting.extend(tiles);
-            while self.show_waiting() {}
+    /// Does something to the drawing, then shows what is different.
+    fn change(&mut self, what: impl FnOnce(&mut Self)) {
+        self.finish();
+        let before = self.document.clone();
+        what(self);
+        self.series = None;
+        self.show_changes(&before);
+        self.publish();
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        self.finish();
+        let before = self.document.clone();
+        let series = edit.series();
+        if let Err(problem) = self.workers.install(|| edit.run(&mut self.document)) {
+            self.shared.note(problem);
+        }
+        if let Some(change) = Change::between(&before, &self.document) {
+            let now = Instant::now();
+            let goes_on = self.series.is_some_and(|(last, at)| {
+                Some(last) == series && now - at < SAME_STEP && !self.history.can_redo()
+            });
+            if goes_on {
+                self.history.go_on();
+            } else {
+                self.history.push(change);
+            }
+            self.series = series.map(|series| (series, now));
+        }
+        self.show_changes(&before);
+        self.publish();
+    }
+
+    fn show_changes(&mut self, before: &Document) {
+        self.around = Around::new(&self.document);
+        let changed = look_changes(before, &self.document);
+        self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+        self.show_selection(before);
+        while self.show_waiting() {}
+    }
+
+    fn show_selection(&self, before: &Document) {
+        let same = match (&before.selection, &self.document.selection) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            let picture = |mask: &Arc<canvas::Mask>| mask.picture(SELECTION_SIDE);
+            let new = self.workers.install(|| self.document.selection.as_ref().map(picture));
+            lock(&self.shared.fresh).selection = Some(new);
+            self.shared.bell.ring(Rung::Once);
+        }
+    }
+
+    // Something that is moved
+
+    fn lift(&mut self) {
+        self.finish();
+        if self.floating.is_some() {
+            return;
+        }
+        let document = &self.document;
+        let piece = can_paint(document).and_then(|()| {
+            let piece = self.workers.install(|| Piece::lift(document));
+            piece.ok_or("There is nothing to move on this layer")
+        });
+        let piece = match piece {
+            Ok(piece) => piece,
+            Err(problem) => {
+                lock(&self.shared.settings).tool = Tool::Draw;
+                return self.shared.note(problem);
+            }
+        };
+        let bounds = piece.bounds();
+        let tile = canvas::TILE;
+        let first_tile = [bounds[0] / tile, bounds[1] / tile];
+        let size = [0, 1].map(|i| ((bounds[i + 2].div_ceil(tile) - first_tile[i]) * tile) as u32);
+        let above = self.tiles_above();
+        let changed: BTreeSet<_> =
+            piece.rest().iter().map(|(i, _)| *i).chain(above.clone()).collect();
+        self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+        for part in [Part::Gone, Part::Add] {
+            self.waiting.extend(above.iter().map(|&index| (part, index)));
+        }
+        self.waiting.extend(piece.tiles().filled().map(|(index, _)| (Part::Piece, index)));
+        let info = &self.document.active_layer().info;
+        lock(&self.shared.show).lifted = Some(Lifted {
+            bounds,
+            first_tile,
+            placement: Placement::at_home(bounds),
+            opacity: info.opacity,
+            blend: info.blend,
+        });
+        let mut fresh = lock(&self.shared.fresh);
+        fresh.lift = Some(Some((size, !above.is_empty())));
+        fresh.more = true;
+        drop(fresh);
+        let rest = piece.rest().iter().cloned().collect();
+        self.floating = Some(Floating { piece, first_tile, rest });
+        while self.show_waiting() {}
+        self.shared.refresh_panels();
+    }
+
+    /// Where something is on the layers above the active one.
+    fn tiles_above(&self) -> Vec<usize> {
+        let layers = &self.document.layers;
+        let seen = |index: usize| {
+            let above = layers[self.document.active + 1..].iter();
+            above.filter(|layer| layer.info.shown).any(|layer| layer.tiles.get(index).is_some())
+        };
+        let all = (0..layers[0].tiles.len()).into_par_iter();
+        self.workers.install(|| {
+            all.filter(|&i| seen(i) && self.around.above(&self.document, i).is_some()).collect()
+        })
+    }
+
+    fn land(&mut self, placement: Option<Placement>) {
+        lock(&self.shared.show).lifted = None;
+        if let Some(floating) = self.floating.take() {
+            let before = self.document.clone();
+            if let Some(placement) = placement {
+                self.workers.install(|| floating.piece.land(&mut self.document, placement));
+            }
+            if let Some(change) = Change::between(&before, &self.document) {
+                self.history.push(change);
+                self.series = None;
+            }
+            self.waiting.retain(|(part, _)| *part == Part::Drawing);
+            // Until now the layers above were not in the picture.
+            let old = floating.rest.into_keys().chain(self.tiles_above());
+            self.waiting.extend(old.map(|index| (Part::Drawing, index)));
+            let mut fresh = lock(&self.shared.fresh);
+            (fresh.lift, fresh.floats, fresh.more) = (Some(None), Some(false), true);
+            drop(fresh);
+            self.show_changes(&before);
         }
         self.publish();
     }
@@ -221,21 +408,52 @@ impl Painter {
         }
         let begun = Instant::now();
         let some = self.waiting.split_off(self.waiting.len().saturating_sub(AT_ONCE));
-        let tiles = &self.document.layers[self.document.active].tiles;
-        let patch = |&index: &usize| {
-            (index, tiles.get(index).map_or_else(Patch::empty, |tile| Patch::new(tile.pixels())))
-        };
-        let patches = self.workers.install(|| some.par_iter().map(patch).collect());
+        if self.floating.is_some() && some.iter().any(|(part, _)| *part == Part::Drawing) {
+            // The piece is there completely. From here on the drawing is without it.
+            lock(&self.shared.fresh).floats = Some(true);
+        }
+        let patches = self.workers.install(|| {
+            some.par_iter().map(|&(part, index)| (part, index, self.look(part, index))).collect()
+        });
         self.hand_over(patches, None, begun);
         true
     }
 
-    fn hand_over(&mut self, patches: Vec<(usize, Patch)>, hand: Option<Instant>, begun: Instant) {
-        let tiles = &self.document.layers[self.document.active].tiles;
+    fn look(&self, part: Part, index: usize) -> Patch {
+        let own = self.document.active_layer().tiles.get(index);
+        let Some(floating) = &self.floating else {
+            let pixels = own.map(|tile| tile.pixels());
+            return self.around.patch(&self.document, index, pixels, false, true);
+        };
+        let above = || self.around.above(&self.document, index);
+        let patch = match part {
+            Part::Piece => floating.piece.tiles().get(index).map(|tile| Patch::new(tile.pixels())),
+            Part::Add => above().map(|above| Patch::flat(&above.add)),
+            Part::Gone => above().map(|above| Patch::flat(&above.gone)),
+            Part::Drawing => {
+                let rest = floating.rest.get(&index).map_or(own, |rest| rest.as_ref());
+                let pixels = rest.map(|tile| tile.pixels());
+                Some(self.around.patch(&self.document, index, pixels, false, false))
+            }
+        };
+        patch.unwrap_or_else(Patch::empty)
+    }
+
+    fn hand_over(
+        &mut self,
+        patches: Vec<(Part, usize, Patch)>,
+        hand: Option<Instant>,
+        begun: Instant,
+    ) {
+        let tiles = &self.document.active_layer().tiles;
         let mut fresh = lock(&self.shared.fresh);
-        for (index, patch) in patches {
-            let (column, row) = tiles.place(index);
-            fresh.patches.insert([row as u32, column as u32], patch);
+        for (part, index, patch) in patches {
+            let (mut column, mut row) = tiles.place(index);
+            if let (Part::Piece, Some(floating)) = (part, &self.floating) {
+                column -= floating.first_tile[0];
+                row -= floating.first_tile[1];
+            }
+            fresh.patches.insert((part, [row as u32, column as u32]), patch);
         }
         fresh.hand = hand.or(fresh.hand);
         fresh.painted += begun.elapsed();
@@ -247,13 +465,21 @@ impl Painter {
     /// After each job that can change the drawing: tells the others what can be done now.
     fn publish(&mut self) {
         self.finished += 1;
+        self.show_status();
+        (self.tell)(Message::Changed);
+    }
+
+    fn show_status(&self) {
+        let document = &self.document;
         let mut status = lock(&self.shared.status);
+        status.layers = document.layers.iter().map(|layer| layer.info.clone()).collect();
+        status.active_layer = document.active_layer().info.id;
+        status.has_selection = document.selection.is_some();
         status.can_undo = self.history.can_undo();
         status.can_redo = self.history.can_redo();
         status.state = self.history.state();
         status.finished = self.finished;
         drop(status);
         self.shared.refresh_panels();
-        (self.tell)(Message::Changed);
     }
 }

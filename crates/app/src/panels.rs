@@ -5,9 +5,11 @@ use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{Button, ComboBox, DragValue, Key, Modal, PopupCloseBehavior, Slider, Ui};
 use render::{FrameRate, FrameStats};
 
+use crate::edit::Edit;
 use crate::keys::COMMAND;
+use crate::layers;
 use crate::maker::{self, Maker};
-use crate::shared::{BIGGEST_BRUSH, Question, SMALLEST_BRUSH, Settings, Show, Status};
+use crate::shared::{BIGGEST_BRUSH, Question, SMALLEST_BRUSH, Settings, Show, Status, Tool};
 use crate::shelf::OwnBrush;
 use crate::studio::{Action, Answer};
 
@@ -28,6 +30,8 @@ pub struct Facts {
     pub moving: bool,
     /// The brushes that the user made.
     pub shelf: Vec<OwnBrush>,
+    /// How hard the pen pressed the last time, if one that knows it was ever here.
+    pub pen: Option<f32>,
 }
 
 impl Facts {
@@ -43,6 +47,7 @@ impl Facts {
             picking: show.picking,
             moving: show.moving,
             shelf,
+            pen: show.pen,
         }
     }
 }
@@ -56,10 +61,16 @@ pub fn show(
 ) {
     egui::Panel::top("tools").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| tools(ui, settings, actions, facts));
+        ui.horizontal_wrapped(|ui| about_tool(ui, settings, actions, facts));
     });
     egui::Panel::bottom("status").show(ui, |ui| {
         ui.horizontal(|ui| status(ui, settings, facts));
     });
+    if settings.layers {
+        egui::Panel::right("layers").resizable(false).show(ui, |ui| {
+            layers::show(ui, &facts.status, actions);
+        });
+    }
     if settings.maker {
         egui::Panel::right("maker").resizable(false).show(ui, |ui| {
             maker::show(ui, settings, maker, actions, &facts.shelf);
@@ -84,11 +95,13 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     button(ui, true, "New", "N", Action::New);
     button(ui, true, "Open", "O", Action::Open);
     button(ui, true, "Save", "S", Action::Save);
+    button(ui, true, "Export", "Shift+E, and E alone does the same once more", Action::Export);
     ui.separator();
     button(ui, facts.status.can_undo, "Undo", "Z", Action::Undo);
     button(ui, facts.status.can_redo, "Redo", "Shift+Z", Action::Redo);
     ui.separator();
     let brush = settings.brush;
+    let draws = settings.tool == Tool::Draw;
     let mut picked = None;
     for (number, kind) in Kind::ALL.into_iter().enumerate() {
         let name = match kind {
@@ -98,12 +111,12 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
             Kind::Pencil => "Pencil",
             Kind::Own => "My brush",
         };
-        let on = brush.kind == kind && !brush.erases;
+        let on = draws && brush.kind == kind && !brush.erases;
         if ui.selectable_label(on, name).on_hover_text((number + 1).to_string()).clicked() {
             picked = Some(Action::Choose(kind));
         }
     }
-    let own = brush.kind == Kind::Own && !brush.erases;
+    let own = draws && brush.kind == Kind::Own && !brush.erases;
     if ui
         .selectable_label(own || settings.maker, "My brushes")
         .on_hover_text("Make brushes and choose one. 5 takes the one you had last.")
@@ -112,7 +125,7 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
         settings.maker ^= true;
     }
     if ui
-        .selectable_label(brush.erases, "Eraser")
+        .selectable_label(draws && brush.erases, "Eraser")
         .on_hover_text("E, and once more to draw again. It erases with the brush you had.")
         .clicked()
     {
@@ -126,25 +139,116 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     {
         picked = Some(Action::Pick);
     }
-    let size = Slider::new(&mut settings.brush.size, SMALLEST_BRUSH..=BIGGEST_BRUSH);
-    ui.add(size.logarithmic(true).suffix(" px").max_decimals(0)).on_hover_text("Size: [ and ]");
+    ui.separator();
+    for (tool, name, help) in [
+        (Tool::Fill, "Fill", "G. Fills everything of one color. A selection is a border."),
+        (Tool::Box, "Box", "M. Selects a rectangle. Shift adds, Alt takes away."),
+        (Tool::Lasso, "Lasso", "L. Selects what you go around. Shift adds, Alt takes away."),
+        (Tool::Wand, "Wand", "W. Selects everything of one color. Shift adds, Alt takes away."),
+        (Tool::Move, "Move", "V. Moves, scales and turns the layer, or what is selected."),
+    ] {
+        if ui.selectable_label(settings.tool == tool, name).on_hover_text(help).clicked() {
+            picked = Some(Action::Use(tool));
+        }
+    }
+    MenuButton::new("Selection").ui(ui, |ui| selection(ui, actions, facts));
+    ui.separator();
+    if ui.selectable_label(settings.layers, "Layers").clicked() {
+        settings.layers ^= true;
+    }
+    actions.extend(picked);
+}
+
+fn selection(ui: &mut Ui, actions: &mut Vec<Action>, facts: &Facts) {
+    let there = facts.status.has_selection;
+    let layer = if there { "it" } else { "the whole layer" };
+    let clear = if there { "Clear what is in it" } else { "Clear the layer" };
+    for (on, text, keys, action) in [
+        (true, "Select all", format!("{COMMAND}+A"), Action::Edit(Edit::SelectAll)),
+        (there, "Select nothing", format!("{COMMAND}+D"), Action::Edit(Edit::SelectNothing)),
+        (there, "Turn around", format!("{COMMAND}+Shift+I"), Action::Edit(Edit::InvertSelection)),
+        (true, &format!("Fill {layer}"), String::new(), Action::FillSelection),
+        (true, clear, "Delete".to_owned(), Action::Edit(Edit::Clear)),
+    ] {
+        if ui.add_enabled(on, Button::new(text).shortcut_text(keys)).clicked() {
+            actions.push(action);
+        }
+    }
+}
+
+/// The second row: what can be set for the tool that is used.
+fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+    match settings.tool {
+        Tool::Draw => about_brush(ui, settings, facts),
+        Tool::Fill => {
+            about_color(ui, settings);
+            opacity(ui, settings);
+        }
+        Tool::Wand => about_color(ui, settings),
+        Tool::Box | Tool::Lasso => {
+            ui.label("Drag to select. Shift adds, Alt takes away, a click selects nothing.");
+        }
+        Tool::Move => {
+            for (text, help, action) in [
+                ("Done", "Enter", Action::PutDown),
+                ("Cancel", "Esc", Action::PutBack),
+                ("Flip sideways", "Left becomes right", Action::Flip([true, false])),
+                ("Flip upside down", "Top becomes bottom", Action::Flip([false, true])),
+            ] {
+                if ui.button(text).on_hover_text(help).clicked() {
+                    actions.push(action);
+                }
+            }
+            ui.label("Drag inside to move, a handle to scale, outside to turn.").on_hover_text(
+                "With Shift, corners change the shape too, and it turns in steps of 15\u{b0}.",
+            );
+        }
+    }
+    ui.separator();
+    let mut button = |ui: &mut Ui, text: &str, keys: &str, action: Action| {
+        if ui.button(text).on_hover_text(format!("{COMMAND}+{keys}")).clicked() {
+            actions.push(action);
+        }
+    };
+    button(ui, "Fit", "0", Action::Fit);
+    button(ui, "100%", "1", Action::FullSize);
+    let degrees = facts.angle.to_degrees().rem_euclid(360.0).round() % 360.0;
+    ui.label(format!("{}   {degrees:.0}\u{b0}", percent(facts.zoom)))
+        .on_hover_text("Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag");
+}
+
+fn about_color(ui: &mut Ui, settings: &mut Settings) {
+    let mut percent = settings.alike.tolerance * 100.0;
+    let slider = Slider::new(&mut percent, 0.0..=100.0).suffix("%").max_decimals(0);
+    ui.label("Similar colors");
+    if ui
+        .add(slider)
+        .on_hover_text("0%: only exactly the same color. More: also similar ones.")
+        .changed()
+    {
+        settings.alike.tolerance = percent / 100.0;
+    }
+    ui.checkbox(&mut settings.alike.all_layers, "Look at all layers")
+        .on_hover_text("On: lines on other layers are borders too. Off: only this layer counts.");
+}
+
+fn opacity(ui: &mut Ui, settings: &mut Settings) {
     let mut percent_opacity = settings.brush.opacity * 100.0;
     let opacity = DragValue::new(&mut percent_opacity).range(1.0..=100.0).suffix("%");
     if ui.add(opacity.max_decimals(0)).on_hover_text("Opacity: drag, or click to type").changed() {
         settings.brush.opacity = percent_opacity / 100.0;
     }
-    let stays = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-    MenuButton::new("Pressure").config(stays).ui(ui, |ui| pressure(ui, settings));
-    ui.separator();
-    button(ui, true, "Fit", "0", Action::Fit);
-    button(ui, true, "100%", "1", Action::FullSize);
-    let degrees = facts.angle.to_degrees().rem_euclid(360.0).round() % 360.0;
-    ui.label(format!("{}   {degrees:.0}\u{b0}", percent(facts.zoom)))
-        .on_hover_text("Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag");
-    actions.extend(picked);
 }
 
-fn pressure(ui: &mut Ui, settings: &mut Settings) {
+fn about_brush(ui: &mut Ui, settings: &mut Settings, facts: &Facts) {
+    let size = Slider::new(&mut settings.brush.size, SMALLEST_BRUSH..=BIGGEST_BRUSH);
+    ui.add(size.logarithmic(true).suffix(" px").max_decimals(0)).on_hover_text("Size: [ and ]");
+    opacity(ui, settings);
+    let stays = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new("Pressure").config(stays).ui(ui, |ui| pressure(ui, settings, facts.pen));
+}
+
+fn pressure(ui: &mut Ui, settings: &mut Settings, pen: Option<f32>) {
     ui.label("Pen").on_hover_text(
         "Left: a light touch is enough. Right: you have to press harder.\n\
          In the middle: exactly what the tablet says.",
@@ -154,6 +258,12 @@ fn pressure(ui: &mut Ui, settings: &mut Settings) {
         ui.add(Slider::new(&mut settings.firmness, -1.0..=1.0).show_value(false));
         ui.label("Firm hand");
     });
+    match pen {
+        Some(pressure) => ui.label(format!("The tablet sends pressure: {:.0}%", pressure * 100.0)),
+        None => ui.label("No pressure has arrived from a tablet yet.").on_hover_text(
+            "In OpenTabletDriver choose File > Presets > Drawing, then draw a line.",
+        ),
+    };
     ui.separator();
     ui.label("Mouse");
     ui.checkbox(&mut settings.speed_pressure, "Thinner when quick")
@@ -265,6 +375,16 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 ui.data_mut(|data| data.insert_temp(id, size));
                 buttons(ui, &[("Create", Answer::Create(size)), ("Cancel", Answer::Cancel)]);
             }
+            Question::Export => {
+                ui.heading("Export a PNG picture");
+                ui.label("What should be where nothing is drawn?");
+                let all = [
+                    ("The paper", Answer::Export { paper: true }),
+                    ("Nothing (see-through)", Answer::Export { paper: false }),
+                    ("Cancel", Answer::Cancel),
+                ];
+                buttons(ui, &all);
+            }
             Question::Recover { name, minutes } => {
                 ui.heading("Bring your drawing back?");
                 let ago = match minutes {
@@ -302,6 +422,7 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use brush::Shape;
+    use canvas::{Blend, LayerInfo};
 
     use super::*;
 
@@ -328,6 +449,7 @@ mod tests {
         shelf: Vec<OwnBrush>,
         actions: Vec<Action>,
         question: Option<Question>,
+        layers: Vec<LayerInfo>,
         time: f64,
     }
 
@@ -340,6 +462,9 @@ mod tests {
                 shelf: Vec::new(),
                 actions: Vec::new(),
                 question: None,
+                layers: [(1, "Paint"), (2, "Lines"), (3, "Light")]
+                    .map(|(id, name)| LayerInfo::new(id, name.to_owned()))
+                    .to_vec(),
                 time: 0.0,
             }
         }
@@ -358,6 +483,9 @@ mod tests {
                 stats: Some(some_stats(160.0, 6.8, 0.9, Some(5.0))),
                 can_undo: true,
                 question: self.question.clone(),
+                layers: self.layers.clone(),
+                active_layer: 2,
+                has_selection: true,
                 ..Default::default()
             };
             let shown = Show { screen_hz: Some(160.0), size: [4000, 3000], ..Default::default() };
@@ -409,12 +537,19 @@ mod tests {
     #[test]
     fn every_button_does_its_job() {
         let mut bar = Bar::new();
-        for text in ["New", "Open", "Save", "Undo", "Redo", "Fit", "100%"] {
+        for text in ["New", "Open", "Save", "Export", "Undo", "Redo", "Fit", "100%"] {
             bar.click(text);
         }
         // Redo is off, because there is nothing to repeat.
-        let wanted =
-            [Action::New, Action::Open, Action::Save, Action::Undo, Action::Fit, Action::FullSize];
+        let wanted = [
+            Action::New,
+            Action::Open,
+            Action::Save,
+            Action::Export,
+            Action::Undo,
+            Action::Fit,
+            Action::FullSize,
+        ];
         assert_eq!(bar.actions, wanted);
     }
 
@@ -504,6 +639,8 @@ mod tests {
             (Question::Unsaved, "Cancel", Answer::Cancel),
             (Question::NewSize([4000, 3000]), "Create", Answer::Create([4000, 3000])),
             (Question::Problem("Oh.".to_owned()), "OK", Answer::Cancel),
+            (Question::Export, "The paper", Answer::Export { paper: true }),
+            (Question::Export, "Nothing (see-through)", Answer::Export { paper: false }),
             (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Restore", Answer::Restore),
             (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Delete it", Answer::Delete),
         ] {
@@ -534,6 +671,83 @@ mod tests {
         let mut wanted: Vec<_> = Kind::ALL.into_iter().map(Action::Choose).collect();
         wanted.extend([Action::Eraser, Action::Pick]);
         assert_eq!(bar.actions, wanted);
+    }
+
+    #[test]
+    fn tools_can_be_chosen() {
+        let mut bar = Bar::new();
+        for text in ["Fill", "Box", "Lasso", "Wand", "Move"] {
+            bar.click(text);
+        }
+        let wanted = [Tool::Fill, Tool::Box, Tool::Lasso, Tool::Wand, Tool::Move].map(Action::Use);
+        assert_eq!(bar.actions, wanted);
+        bar.actions.clear();
+        bar.settings.tool = Tool::Move;
+        for text in ["Done", "Cancel", "Flip sideways", "Flip upside down"] {
+            bar.click(text);
+        }
+        let flips = [[true, false], [false, true]].map(Action::Flip);
+        assert_eq!(bar.actions[..2], [Action::PutDown, Action::PutBack]);
+        assert_eq!(bar.actions[2..], flips);
+        bar.actions.clear();
+        bar.settings.tool = Tool::Wand;
+        bar.click("Look at all layers");
+        assert!(!bar.settings.alike.all_layers);
+        for (text, action) in [
+            ("Select all", Action::Edit(Edit::SelectAll)),
+            ("Select nothing", Action::Edit(Edit::SelectNothing)),
+            ("Turn around", Action::Edit(Edit::InvertSelection)),
+            ("Fill it", Action::FillSelection),
+            ("Clear what is in it", Action::Edit(Edit::Clear)),
+        ] {
+            bar.click("Selection");
+            bar.click(text);
+            assert_eq!(bar.actions.pop(), Some(action));
+        }
+    }
+
+    #[test]
+    fn layers_can_be_changed() {
+        let mut bar = Bar::new();
+        for (text, edit) in [
+            ("New", None),
+            ("Copy", Some(Edit::CopyLayer)),
+            ("Remove", Some(Edit::DeleteLayer)),
+            ("Up", Some(Edit::MoveLayer(2, 2))),
+            ("Down", Some(Edit::MoveLayer(2, 0))),
+            ("Merge down", Some(Edit::MergeDown)),
+            ("Lock", Some(Edit::Lock(2, true))),
+        ] {
+            bar.click(text);
+            // "New" is also a button for drawings, and that one comes first.
+            assert_eq!(bar.actions.pop(), Some(edit.map_or(Action::New, Action::Edit)));
+        }
+        bar.click("Paint");
+        assert_eq!(bar.actions.pop(), Some(Action::Activate(1)));
+        bar.click("Normal");
+        bar.click("Multiply (shadow)");
+        assert_eq!(bar.actions.pop(), Some(Action::Edit(Edit::Blend(2, Blend::Multiply))));
+        assert!(bar.actions.is_empty());
+        bar.click("Layers");
+        assert!(!bar.settings.layers);
+    }
+
+    #[test]
+    fn looking_changes_nothing() {
+        let mut bar = Bar::new();
+        for tool in [Tool::Draw, Tool::Fill, Tool::Box, Tool::Wand, Tool::Move] {
+            bar.settings.tool = tool;
+            for percent in 0..=100 {
+                let part = percent as f32 / 100.0;
+                bar.layers[1].opacity = part;
+                bar.settings.alike.tolerance = part;
+                bar.settings.brush.opacity = part.max(0.01);
+                bar.frame(Vec::new());
+                assert_eq!(bar.actions, [], "{percent}");
+                assert!((bar.settings.alike.tolerance - part).abs() < 1e-5);
+                assert!((bar.settings.brush.opacity - part.max(0.01)).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

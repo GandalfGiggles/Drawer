@@ -5,16 +5,19 @@ use brush::Brush;
 use canvas::View;
 
 mod error;
+mod export;
 mod open;
 mod save;
 
 pub use error::{OpenError, SaveError};
+pub use export::export;
 pub use open::{Opened, open};
 pub use save::{Saved, save};
 
 /// Written into every file. A file with a higher number comes from a newer Drawer.
 /// Raise it only when older versions could no longer read the file correctly.
-const FORMAT: i32 = 1;
+/// 2: layers can be hidden, see-through, locked, and blend in several ways.
+const FORMAT: i32 = 2;
 /// "Drwr". Tells a drawing from any other SQLite file.
 const APPLICATION: i32 = 0x4472_7772;
 /// What the names of files end with.

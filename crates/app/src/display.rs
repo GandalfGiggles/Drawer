@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use render::{Effort, FrameMeter, FrameRate, Look, News, Pace, Ring, Screen};
+use render::{Effort, FrameMeter, FrameRate, Lifted, Lines, Look, News, Pace, Ring, Screen};
 
-use crate::shared::{Rung, Shared, lock};
+use crate::placing;
+use crate::shared::{Rung, Shared, Tool, lock};
 use crate::speed_test::SpeedTest;
 use crate::studio::{Alarm, Message, Tell};
 
@@ -32,7 +33,8 @@ pub fn start(
         let _alarm = Alarm::new(&tell, "display");
         lock(&shared.status).graphics = screen.describe();
         let (meter, pace) = Default::default();
-        Display { screen, shared, tell, meter, pace, speed_test, has_window }.work()
+        let (lifted, floats) = (None, false);
+        Display { screen, shared, tell, meter, pace, speed_test, has_window, lifted, floats }.work()
     };
     thread.spawn(run).expect("threads can be started")
 }
@@ -45,6 +47,10 @@ struct Display {
     pace: Pace,
     speed_test: Option<SpeedTest>,
     has_window: bool,
+    /// What the hand moves. It stays here until the drawing is ready without it.
+    lifted: Option<Lifted>,
+    /// The graphics chip has it as a picture of its own now.
+    floats: bool,
 }
 
 impl Display {
@@ -96,11 +102,18 @@ impl Display {
             // From here on it is work. Before, it was waiting for the screen. Only now look what
             // is there, so that it is as new as can be.
             let begun = Instant::now();
-            let look = self.look(begun);
+            self.change_over();
+            let (look, lines) = self.look(begun);
             let (news, hand, brush, left) = self.news();
             owed = left;
             let picture = Arc::clone(&lock(&self.shared.panels).picture);
-            self.screen.finish(frame, news, &look, &picture);
+            self.screen.finish(frame, news, &look, &lines, &picture);
+            #[cfg(test)]
+            if let Some(sender) = lock(&self.shared.show).copy.take()
+                && let Some(colors) = self.screen.look()
+            {
+                let _ = sender.send(colors);
+            }
             let now = Instant::now();
             let lag = hand.map(|at| now.saturating_duration_since(at));
             let effort = Effort { work: now - begun, brush, lag };
@@ -136,11 +149,12 @@ impl Display {
         let mut left = true;
         while left {
             let Some(frame) = self.screen.begin() else { return };
-            let look = self.look(Instant::now());
+            self.change_over();
+            let (look, lines) = self.look(Instant::now());
             let (news, _, _, more) = self.news();
             left = more;
             let picture = Arc::clone(&lock(&self.shared.panels).picture);
-            self.screen.finish(frame, news, &look, &picture);
+            self.screen.finish(frame, news, &look, &lines, &picture);
         }
         self.screen.wait();
     }
@@ -161,7 +175,33 @@ impl Display {
         }
     }
 
-    fn look(&self, now: Instant) -> Look {
+    /// Something begins to float, or stops. Until everything for that is there, the last picture
+    /// stays on the screen.
+    fn change_over(&mut self) {
+        while let Some(floats) = {
+            let fresh = lock(&self.shared.fresh);
+            fresh.floats
+        } {
+            let (news, _, _, left) = self.drawing_news();
+            let nothing = news.patches.is_empty();
+            self.screen.bring(news);
+            let mut fresh = lock(&self.shared.fresh);
+            if fresh.floats == Some(floats) && !left && !fresh.more && fresh.patches.is_empty() {
+                fresh.floats = None;
+                self.floats = floats;
+                return;
+            }
+            drop(fresh);
+            if nothing {
+                if self.shared.bell.is_over() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn look(&mut self, now: Instant) -> (Look, Lines) {
         let settings = *lock(&self.shared.settings);
         let mut show = lock(&self.shared.show);
         let window = show.window();
@@ -173,36 +213,62 @@ impl Display {
         let ring = show
             .pointer
             .filter(|&place| show.over_canvas(place) && radius > 2.0 * line)
+            .filter(|_| settings.tool == Tool::Draw)
             .filter(|_| !(show.moving || show.picking || settings.picking))
             .map(|place| Ring {
                 middle: place.map(|v| v as f32),
                 radius: radius as f32,
                 line: line as f32,
             });
-        let look = Look { view, paper: show.paper, ring };
+        self.lifted = show.lifted.or(self.lifted);
+        let lifted = self.lifted.filter(|_| self.floats);
+        let look = Look { view, paper: show.paper, ring, lifted };
+        let on_screen = |place: [f64; 2]| view.to_window(place, window).map(|v| v as f32);
+        let mut lines = Lines { width: line as f32, ..Default::default() };
+        if show.outline.len() > 1 {
+            lines.loops.push(show.outline.iter().copied().map(on_screen).collect());
+        }
+        if let Some(lifted) = &show.lifted {
+            let placement = lifted.placement.settled(lifted.bounds);
+            lines.loops.push(placement.corners(lifted.bounds).map(on_screen).to_vec());
+            lines.handles = placing::handles(lifted).map(|(_, place)| on_screen(place)).to_vec();
+        }
         drop(show);
         if moved {
             // The panels say how big it is now.
             self.shared.refresh_panels();
         }
-        look
+        (look, lines)
     }
 
     /// New pixels, when the hand made them, how long the brush needed, and whether there are
     /// more.
-    fn news(&self) -> (News, Option<Instant>, Duration, bool) {
-        let textures = std::mem::take(&mut lock(&self.shared.panels).textures);
+    fn news(&mut self) -> (News, Option<Instant>, Duration, bool) {
+        let (mut news, hand, painted, left) = self.drawing_news();
+        news.textures = std::mem::take(&mut lock(&self.shared.panels).textures);
+        (news, hand, painted, left)
+    }
+
+    /// Without the pictures for the panels.
+    fn drawing_news(&mut self) -> (News, Option<Instant>, Duration, bool) {
         let mut fresh = lock(&self.shared.fresh);
         let mut patches = Vec::with_capacity(fresh.patches.len().min(MOST_PATCHES));
         while patches.len() < MOST_PATCHES
-            && let Some(([row, column], patch)) = fresh.patches.pop_first()
+            && let Some(((part, [row, column]), patch)) = fresh.patches.pop_first()
         {
-            patches.push(([column, row], patch));
+            patches.push((part, [column, row], patch));
         }
         let left = !fresh.patches.is_empty();
         let hand = if left { None } else { fresh.hand.take() };
         let painted = std::mem::take(&mut fresh.painted);
-        (News { started: fresh.started.take(), patches, textures }, hand, painted, left)
+        let (started, lift) = (fresh.started.take(), fresh.lift.take());
+        let selection = fresh.selection.take();
+        drop(fresh);
+        if started.is_some() {
+            (self.floats, self.lifted) = (false, None);
+        }
+        let news = News { started, lift, selection, patches, textures: Vec::new() };
+        (news, hand, painted, left)
     }
 
     fn about(&self) -> String {

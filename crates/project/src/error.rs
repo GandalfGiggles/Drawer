@@ -67,6 +67,9 @@ impl std::error::Error for OpenError {}
 impl From<rusqlite::Error> for OpenError {
     fn from(problem: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode;
+        if matches!(problem, rusqlite::Error::InvalidColumnType(..)) {
+            return Self::Damaged("something in it makes no sense".to_owned());
+        }
         match problem.sqlite_error_code() {
             Some(ErrorCode::NotADatabase) => Self::NotADrawing,
             Some(ErrorCode::CannotOpen) => Self::NotFound,

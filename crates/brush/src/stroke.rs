@@ -4,12 +4,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use canvas::{Change, Document, Patch, TILE, Tile, pixel};
+use canvas::{Around, Change, Cover, Document, Mask, Patch, TILE, Tile, pixel};
 use input::StrokePoint;
 use rayon::prelude::*;
 
 use crate::build_up::{cover_softly, cover_with_bristles, cover_with_pencil};
-use crate::ink::{Part, cover_with_ink, put_over, take_away};
+use crate::ink::{Part, cover_with_ink, put_on_paint, put_over, take_away};
 use crate::line::{Line, Mark};
 use crate::own::{Recipe, cover_with_own};
 use crate::texture::{bristles, fine_paper, rough_paper};
@@ -153,7 +153,7 @@ impl Stroke {
     pub fn new(document: &Document, brush: Brush, first: StrokePoint) -> Self {
         let (mut marks, mut count) = (Vec::new(), 0);
         let line = Line::new(first, &mut tip(brush, &mut marks, &mut count));
-        let layer = document.layers[document.active].id;
+        let layer = document.active_layer().info.id;
         Self { layer, brush, line, count, marks, tiles: HashMap::new() }
     }
 
@@ -166,14 +166,17 @@ impl Stroke {
         self.line.finish(&mut tip(self.brush, &mut self.marks, &mut self.count));
     }
 
-    /// Draws everything that was added since the last time. Returns the changed tiles.
-    pub fn draw(&mut self, document: &mut Document) -> Vec<(usize, Patch)> {
+    /// Draws everything that was added since the last time. Returns the changed tiles as they
+    /// look with all layers. Nothing changes beside the selection.
+    pub fn draw(&mut self, document: &mut Document, around: &Around) -> Vec<(usize, Patch)> {
         let marks = std::mem::take(&mut self.marks);
         if marks.is_empty() {
             return Vec::new();
         }
         let size = [document.width() as usize, document.height() as usize];
-        let tiles = &mut document.layer_mut(self.layer).expect("the layer is still there").tiles;
+        let selection = document.selection.clone();
+        let layer = document.layer_mut(self.layer).expect("the layer is still there");
+        let (tiles, locked) = (&mut layer.tiles, layer.info.locked);
 
         let brush = self.brush;
         let touched: BTreeSet<usize> = marks
@@ -185,7 +188,8 @@ impl Stroke {
             })
             .filter_map(|(column, row)| tiles.index(column, row))
             // Where nothing is, nothing can be erased.
-            .filter(|&index| !self.brush.erases || tiles.get(index).is_some())
+            .filter(|&index| !(self.brush.erases || locked) || tiles.get(index).is_some())
+            .filter(|&index| cover_of(&selection, index) != &Cover::Nothing)
             .collect();
         // Taken out of the layer, so that each tile can be drawn on by itself.
         let mut work: Vec<Under> = touched
@@ -204,13 +208,19 @@ impl Stroke {
             .collect();
 
         let across = tiles.across();
+        let there = &*document;
         let patches: Vec<_> = work
             .par_iter_mut()
             .filter_map(|under| {
-                let place = (under.index % across, under.index / across);
-                draw_tile(under, &marks, place, size, &brush).map(|patch| (under.index, patch))
+                let index = under.index;
+                let place = (index % across, index / across);
+                let selected = cover_of(&selection, index);
+                let plain = draw_tile(under, &marks, place, size, &brush, selected, locked)?;
+                let pixels = under.now.as_ref().map(|tile| tile.pixels());
+                Some((index, around.patch(there, index, pixels, plain, true)))
             })
             .collect();
+        let tiles = &mut document.layer_mut(self.layer).expect("it was there before").tiles;
         for mut under in work {
             tiles.set(under.index, under.now.take());
             self.tiles.insert(under.index, under);
@@ -235,8 +245,12 @@ impl Stroke {
                 before.push((index, under.before));
             }
         }
-        (!before.is_empty()).then_some(Change { layer: self.layer, before })
+        (!before.is_empty()).then(|| Change::on_layer(self.layer, before))
     }
+}
+
+fn cover_of(selection: &Option<Arc<Mask>>, index: usize) -> &Cover {
+    selection.as_ref().map_or(&Cover::Full, |mask| mask.tile(index))
 }
 
 fn tip(brush: Brush, marks: &mut Vec<Mark>, count: &mut u32) -> impl FnMut(&StrokePoint) -> f32 {
@@ -269,14 +283,16 @@ fn part_under(mark: &Mark, reach: f32, (column, row): (usize, usize), size: [usi
     Part { left, top, right, bottom }
 }
 
-/// Returns the new picture of the tile, if it changed.
+/// `None` if nothing changed. Otherwise whether all pixels are the same now.
 fn draw_tile(
     under: &mut Under,
     marks: &[Mark],
     (column, row): (usize, usize),
     size: [usize; 2],
     brush: &Brush,
-) -> Option<Patch> {
+    selected: &Cover,
+    locked: bool,
+) -> Option<bool> {
     if under.solid {
         return None;
     }
@@ -308,23 +324,34 @@ fn draw_tile(
     const NOTHING: &[u32] = &[0; TILE * TILE];
     let before = under.before.as_ref().map_or(NOTHING, |tile| tile.pixels());
     let pixels = Tile::change(under.now.get_or_insert_with(Tile::empty));
-    if under.solid && brush.opacity == 1.0 {
+    if under.solid && brush.opacity == 1.0 && !locked && selected == &Cover::Full {
         // Everything that was there is hidden, or gone.
         let [r, g, b] = brush.color;
         let color = if brush.erases { 0 } else { pixel([r, g, b, 255]) };
         pixels.fill(color);
-        return Some(Patch::plain(color));
+        return Some(true);
     }
+    let mut part = [0.0; TILE];
     for y in changed.top..changed.bottom {
         let row = y * TILE + changed.left..y * TILE + changed.right;
         let (new, old) = (&mut pixels[row.clone()], &before[row.clone()]);
-        if brush.erases {
-            take_away(new, old, &under.cover[row], brush.opacity);
-        } else {
-            put_over(new, old, &under.cover[row], brush.opacity, brush.color.map(f32::from));
+        let mut cover = &under.cover[row.clone()];
+        if let Cover::Part(selected) = selected {
+            for ((part, cover), &selected) in part.iter_mut().zip(cover).zip(&selected[row]) {
+                *part = cover * (f32::from(selected) / 255.0);
+            }
+            cover = &part[..cover.len()];
+        }
+        let color = brush.color.map(f32::from);
+        match (brush.erases, locked) {
+            // The shape of what is there has to stay.
+            (true, true) => new.copy_from_slice(old),
+            (true, false) => take_away(new, old, cover, brush.opacity),
+            (false, true) => put_on_paint(new, old, cover, brush.opacity, color),
+            (false, false) => put_over(new, old, cover, brush.opacity, color),
         }
     }
-    Some(Patch::new(pixels))
+    Some(false)
 }
 
 #[cfg(test)]
@@ -366,16 +393,17 @@ mod tests {
         points: &[StrokePoint],
         at_once: usize,
     ) -> Option<Change> {
+        let around = Around::new(document);
         let mut stroke = Stroke::new(document, brush, points[0]);
         for points in points[1..].chunks(at_once) {
             points.iter().for_each(|point| stroke.add(*point));
-            for (index, patch) in stroke.draw(document) {
+            for (index, patch) in stroke.draw(document, &around) {
                 let tile = document.layers[0].tiles.get(index).unwrap();
                 assert!(patch.bytes() == Patch::new(tile.pixels()).bytes());
             }
         }
         stroke.finish();
-        stroke.draw(document);
+        stroke.draw(document, &around);
         stroke.into_change(document)
     }
 
@@ -531,12 +559,12 @@ mod tests {
         let line = [StrokePoint::mouse(0.0, 150.0, 0.0), StrokePoint::mouse(400.0, 150.0, 0.0)];
         let change = draw_with(&mut document, rubber, &line, 1).unwrap();
         // Tiles without paint were left alone.
-        assert_eq!(change.before.len(), filled);
+        assert_eq!(change.tile_count(), filled);
         history.push(change);
         assert!(all_pixels(&document).iter().all(|&pixel| pixel == 0));
         // There is nothing left to erase.
         assert!(draw_with(&mut document, rubber, &line, 1).is_none());
-        history.undo(&mut document).unwrap();
+        assert!(history.undo(&mut document));
         assert!(all_pixels(&document) == before);
     }
 
@@ -570,7 +598,7 @@ mod tests {
             looks.push(all_pixels(&document));
         }
         for old in looks.iter().rev().skip(1) {
-            history.undo(&mut document).unwrap();
+            assert!(history.undo(&mut document));
             assert!(all_pixels(&document) == *old);
         }
     }
@@ -597,8 +625,8 @@ mod tests {
         // The square around this dot reaches into four tiles, the dot itself only into three.
         let dot = [StrokePoint::mouse(121.0, 121.0, 0.0); 2];
         let change = draw(&mut document, 17.0, &dot, 1).unwrap();
-        assert_eq!(change.before.len(), document.layers[0].tiles.filled().count());
-        assert_eq!(change.before.len(), 3);
+        assert_eq!(change.tile_count(), document.layers[0].tiles.filled().count());
+        assert_eq!(change.tile_count(), 3);
     }
 
     #[test]
@@ -621,13 +649,14 @@ mod tests {
     fn a_save_in_the_middle_of_a_stroke_keeps_its_pixels() {
         let mut document = Document::new(600, 400).unwrap();
         let points = wave();
+        let around = Around::new(&document);
         let mut stroke = Stroke::new(&document, ink(40.0), points[0]);
         points[1..40].iter().for_each(|point| stroke.add(*point));
-        stroke.draw(&mut document);
+        stroke.draw(&mut document, &around);
         let copy = document.clone();
         let look = all_pixels(&copy);
         points[40..].iter().for_each(|point| stroke.add(*point));
-        stroke.draw(&mut document);
+        stroke.draw(&mut document, &around);
         assert!(all_pixels(&copy) == look && all_pixels(&document) != look);
         let stamps = |document: &Document| {
             document.layers[0].tiles.filled().map(|(i, tile)| (i, tile.stamp())).collect::<Vec<_>>()

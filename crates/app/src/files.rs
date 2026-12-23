@@ -25,6 +25,12 @@ pub enum FileJob {
         desk: Desk,
         beside: PathBuf,
     },
+    /// As a picture for other programs.
+    Export {
+        document: Document,
+        path: PathBuf,
+        paper: bool,
+    },
     Open {
         path: PathBuf,
         desk: Desk,
@@ -89,6 +95,11 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
                 let result = project::save(&document, &desk, &path, None);
                 let result = result.map(|_| ()).map_err(|problem| problem.to_string());
                 tell(Message::CopySaved { path, result });
+            }
+            FileJob::Export { document, path, paper } => {
+                let result = project::export(&document, &path, paper);
+                let result = result.map_err(|problem| problem.to_string());
+                tell(Message::Exported { path, result });
             }
             FileJob::Open { path, desk } => {
                 let result = project::open(&path, desk).map_err(|problem| problem.to_string());
@@ -169,13 +180,13 @@ fn numbered(path: &Path) -> PathBuf {
 }
 
 /// What was chosen in the window of the system, with the right ending.
-pub fn with_ending(path: PathBuf) -> PathBuf {
-    if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case(EXTENSION)) {
+pub fn with_ending(path: PathBuf, wanted: &str) -> PathBuf {
+    if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case(wanted)) {
         return path;
     }
     let mut name = path.into_os_string();
     name.push(".");
-    name.push(EXTENSION);
+    name.push(wanted);
     name.into()
 }
 
@@ -197,10 +208,11 @@ mod tests {
 
     #[test]
     fn names_end_correctly() {
-        let end = |name: &str| with_ending(name.into()).to_string_lossy().into_owned();
+        let end = |name: &str| with_ending(name.into(), EXTENSION).to_string_lossy().into_owned();
         assert_eq!(end("a.drawer"), "a.drawer");
         assert_eq!(end("a.Drawer"), "a.Drawer");
         assert_eq!(end("a"), "a.drawer");
+        assert_eq!(with_ending("a.b".into(), "png"), PathBuf::from("a.b.png"));
         assert_eq!(end("version 1.5"), "version 1.5.drawer");
     }
 }

@@ -5,8 +5,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use brush::{Brush, Kind, Recipe};
-use canvas::{Document, TILE, Tile, TilePixels, View};
-use project::{Desk, OpenError, Saved, open, save};
+use canvas::{Blend, Document, LayerInfo, TILE, Tile, TilePixels, View};
+use project::{Desk, OpenError, Saved, export, open, save};
 
 const DESK: Desk = Desk {
     view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5 }),
@@ -72,6 +72,12 @@ fn drawing() -> Document {
     document.add_layer(7, "Zweite Ebene \u{1f58c} 'quoted'".to_owned());
     document.add_layer(3, String::new());
     document.active = 1;
+    let looks =
+        [(true, 1.0, Blend::Normal), (false, 0.3, Blend::Multiply), (true, 0.7, Blend::Screen)];
+    for (layer, (shown, opacity, blend)) in document.layers.iter_mut().zip(looks) {
+        let locked = !shown;
+        layer.info = LayerInfo { shown, opacity, blend, locked, ..layer.info.clone() };
+    }
     for index in 0..30 {
         put(&mut document, 0, index, &noise(index as u32, 1 + index as u32 * 9));
     }
@@ -83,14 +89,14 @@ fn same(a: &Document, b: &Document) {
     let about = |d: &Document| (d.width(), d.height(), d.paper, d.active, d.layers.len());
     assert_eq!(about(a), about(b));
     for (a, b) in a.layers.iter().zip(&b.layers) {
-        assert_eq!((a.id, &a.name), (b.id, &b.name));
+        assert_eq!(a.info, b.info);
         for index in 0..a.tiles.len() {
             let pixels = |l: &canvas::Layer| l.tiles.get(index).map(|tile| *tile.pixels());
             let nothing = [0; TILE * TILE];
             assert!(
                 pixels(a).unwrap_or(nothing) == pixels(b).unwrap_or(nothing),
                 "layer {}, tile {index}",
-                a.id
+                a.info.id
             );
         }
     }
@@ -126,7 +132,7 @@ fn later_saves_write_only_what_changed() {
     put(&mut document, 0, 6, &[0; TILE * TILE]); // Empty, which is as good as gone.
     let layer = document.layers.remove(1); // Another order.
     document.layers.insert(0, layer);
-    document.layers[1].name = "New name".to_owned();
+    document.layers[1].info.name = "New name".to_owned();
     saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
     check(&document, &DESK, &path);
 
@@ -134,7 +140,7 @@ fn later_saves_write_only_what_changed() {
     let mut opened = open(&path, OTHER_DESK).unwrap();
     put(&mut opened.document, 1, 9, &noise(1002, 3));
     let layer = opened.document.layers.remove(2);
-    assert_eq!(layer.id, 3);
+    assert_eq!(layer.info.id, 3);
     save(&opened.document, &OTHER_DESK, &path, Some(&opened.saved)).unwrap();
     check(&opened.document, &OTHER_DESK, &path);
 
@@ -233,7 +239,7 @@ fn wrong_files_are_refused_politely() {
         rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
         result(&path)
     };
-    assert!(matches!(change("PRAGMA user_version = 2"), OpenError::Newer));
+    assert!(matches!(change("PRAGMA user_version = 3"), OpenError::Newer));
     for sql in [
         "UPDATE info SET value = 999999 WHERE name = 'width'",
         "UPDATE info SET value = -5 WHERE name = 'height'",
@@ -242,6 +248,9 @@ fn wrong_files_are_refused_politely() {
         "DELETE FROM layers",
         "UPDATE layers SET id = -1 WHERE id = 7",
         "DELETE FROM layers WHERE id = 1",
+        "UPDATE layers SET opacity = 1.5 WHERE id = 7",
+        "UPDATE layers SET opacity = 'x' WHERE id = 7",
+        "UPDATE layers SET blend = 'dissolve' WHERE id = 7",
         "UPDATE tiles SET row = 5000 WHERE row = 0 AND col = 0",
         "UPDATE tiles SET col = -1 WHERE row = 0 AND col = 0",
         "UPDATE tiles SET pixels = x'00ff00ff' WHERE row = 0 AND col = 0",
@@ -347,7 +356,56 @@ fn files_of_every_version_open() {
     std::fs::write(&path, old).unwrap();
     // There was only ink then. What the file does not know stays as it was.
     let brush = Brush { size: DESK.brush.size, color: DESK.brush.color, ..OTHER_DESK.brush };
-    check(&drawing(), &Desk { brush, own: 0, ..DESK }, &path);
+    // Neither did it know more about layers than their names.
+    let mut document = drawing();
+    for layer in &mut document.layers {
+        layer.info = LayerInfo::new(layer.info.id, layer.info.name.clone());
+    }
+    let saved = check(&document, &Desk { brush, own: 0, ..DESK }, &path);
+    // The next save makes a new kind of file of it.
+    document.layers[0].info.opacity = 0.5;
+    save(&document, &DESK, &path, Some(&saved)).unwrap();
+    check(&document, &DESK, &path);
+
+    std::fs::write(&path, include_bytes!("format-2.drawer")).unwrap();
+    check(&drawing(), &DESK, &path);
+}
+
+#[test]
+fn exported_pictures_look_like_the_drawing() {
+    let folder = Folder::new("export");
+    let path = folder.0.join("a.png");
+    let document = drawing();
+    for paper in [true, false] {
+        // The second time there is a file already.
+        export(&document, &path, paper).unwrap();
+        let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut picture = png::Decoder::new(file).read_info().unwrap();
+        let mut colors = vec![0; picture.output_buffer_size().unwrap()];
+        let info = picture.next_frame(&mut colors).unwrap();
+        assert_eq!((info.width, info.height), (1000, 700));
+        let parts = if paper { 3 } else { 4 };
+        assert_eq!(colors.len(), 1000 * 700 * parts);
+        for (x, y) in [(0, 0), (127, 5), (128, 5), (999, 699), (400, 300), (990, 2)] {
+            let color = &colors[(y * 1000 + x) * parts..][..parts];
+            let seen = document.color_at([x as f64, y as f64]).unwrap();
+            if paper {
+                assert_eq!(color, seen);
+                continue;
+            }
+            // Put on the paper, it is the same. Not where a layer only makes darker or lighter.
+            let part = f32::from(color[3]) / 255.0;
+            if document.layers[2].tiles.get(y / TILE * 8 + x / TILE).is_none() {
+                for i in 0..3 {
+                    let below = f32::from(document.paper[i]) * (1.0 - part);
+                    let on_paper = f32::from(color[i]) * part + below;
+                    assert!((on_paper - f32::from(seen[i])).abs() <= 1.5, "{x}, {y}");
+                }
+            }
+        }
+    }
+    assert_eq!(folder.files(), ["a.png"]);
+    assert!(export(&document, &folder.0.join("no such folder/a.png"), true).is_err());
 }
 
 #[test]

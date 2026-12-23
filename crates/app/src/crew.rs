@@ -74,7 +74,7 @@ impl Crew {
             studio.open_this(path.clone());
         }
         let test = options.speed_test.clone().map(|(file, length)| SpeedTest::new(file, length));
-        let robot = test.is_some().then(|| robot::Robot::start(&shared, tell));
+        let robot = test.is_some().then(|| robot::Robot::start(&shared, tell, options.moves));
         let panels = panel_thread::start(Arc::clone(&shared), Arc::clone(tell), context, first);
         let display = display::start(screen, shared, Arc::clone(tell), test, has_window);
         let clock = options.recovery.is_some().then(|| start_clock(Arc::clone(tell)));

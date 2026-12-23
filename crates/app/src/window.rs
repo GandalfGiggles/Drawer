@@ -19,7 +19,7 @@ use crate::keys;
 use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
 use crate::platform::{self, PenNews, Tablet};
-use crate::shared::{Rung, lock};
+use crate::shared::{Rung, Tool, lock};
 use crate::studio::{Action, Button, Held, Message, Tell, Wish};
 
 /// The window appears with its first picture, so it doesn't flash white. If that never comes,
@@ -272,9 +272,11 @@ impl Open {
     }
 
     fn show_picking(&self) {
+        let tool = lock(&self.crew.shared().settings).tool;
+        let picking = self.held.alt && matches!(tool, Tool::Draw | Tool::Fill);
         let mut show = lock(&self.crew.shared().show);
-        if show.picking != self.held.alt {
-            show.picking = self.held.alt;
+        if show.picking != picking {
+            show.picking = picking;
             drop(show);
             self.crew.shared().bell.ring(Rung::Once);
             self.crew.shared().refresh_panels();
@@ -337,7 +339,11 @@ impl Open {
             PhysicalKey::Code(code) => Some(code),
             PhysicalKey::Unidentified(_) => None,
         };
-        let action = keys::action(&key, code, self.modifiers).filter(|_| down);
+        let tool = lock(&self.crew.shared().settings).tool;
+        // Otherwise these keys belong to questions and fields.
+        let ends = |action: &Action| matches!(action, Action::PutDown | Action::PutBack);
+        let action = keys::action(&key, code, self.modifiers)
+            .filter(|action| down && (!ends(action) || tool == Tool::Move));
         if let Some(action) = action {
             use Action::{Bigger, Redo, Smaller, Undo, ZoomIn, ZoomOut};
             let repeats = matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut);
@@ -362,7 +368,10 @@ impl Open {
                 }
             }
             message => {
-                if matches!(message, Message::SaveTo(_) | Message::OpenFrom(_)) {
+                if matches!(
+                    message,
+                    Message::SaveTo(_) | Message::ExportTo(_) | Message::OpenFrom(_)
+                ) {
                     self.asking = false;
                 }
                 self.crew.studio.hear(message);
@@ -376,6 +385,7 @@ impl Open {
             match wish {
                 Wish::Close => self.closing = true,
                 Wish::AskWhereToSave { name } => self.ask_where_to_save(name),
+                Wish::AskWhereToExport { name } => self.ask_where_to_export(name),
                 Wish::AskWhatToOpen => self.ask_what_to_open(),
             }
         }
@@ -390,25 +400,33 @@ impl Open {
         }
     }
 
-    fn dialog(&self) -> rfd::AsyncFileDialog {
-        rfd::AsyncFileDialog::new()
-            .add_filter("Drawer drawing", &[EXTENSION])
-            .set_parent(&*self.window)
+    fn dialog(&self, kind: &str, ending: &str) -> rfd::AsyncFileDialog {
+        rfd::AsyncFileDialog::new().add_filter(kind, &[ending]).set_parent(&*self.window)
     }
 
     fn ask_where_to_save(&mut self, name: String) {
         if std::mem::replace(&mut self.asking, true) {
             return;
         }
-        let answer = self.dialog().set_file_name(format!("{name}.{EXTENSION}")).save_file();
+        let dialog = self.dialog("Drawer drawing", EXTENSION);
+        let answer = dialog.set_file_name(format!("{name}.{EXTENSION}")).save_file();
         self.wait_for(answer, Message::SaveTo);
+    }
+
+    fn ask_where_to_export(&mut self, name: String) {
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        let dialog = self.dialog("PNG picture", "png");
+        let answer = dialog.set_file_name(format!("{name}.png")).save_file();
+        self.wait_for(answer, Message::ExportTo);
     }
 
     fn ask_what_to_open(&mut self) {
         if std::mem::replace(&mut self.asking, true) {
             return;
         }
-        let answer = self.dialog().pick_file();
+        let answer = self.dialog("Drawer drawing", EXTENSION).pick_file();
         self.wait_for(answer, Message::OpenFrom);
     }
 

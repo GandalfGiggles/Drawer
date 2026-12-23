@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use canvas::{Document, pack, preview};
+use canvas::{Document, LayerInfo, pack, preview};
 use rayon::prelude::*;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -19,7 +19,15 @@ const AT_ONCE: usize = 256;
 
 const TABLES: &str = "
     CREATE TABLE info (name TEXT PRIMARY KEY, value) WITHOUT ROWID;
-    CREATE TABLE layers (id INTEGER PRIMARY KEY, place INTEGER NOT NULL, name TEXT NOT NULL);
+    CREATE TABLE layers (
+        id INTEGER PRIMARY KEY,
+        place INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        shown INTEGER NOT NULL,
+        opacity REAL NOT NULL,
+        blend TEXT NOT NULL,
+        locked INTEGER NOT NULL
+    );
     CREATE TABLE tiles (
         layer INTEGER NOT NULL,
         row INTEGER NOT NULL,
@@ -123,6 +131,11 @@ fn update(document: &Document, desk: &Desk, last: &Saved) -> Result<Option<Saved
     if number("id").ok() != Some(last.id) || number("saves").ok() != Some(last.saves) {
         return Ok(None);
     }
+    // An older kind of file has no place for some of what is there now.
+    let format: i32 = file.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if format != FORMAT {
+        return Ok(None);
+    }
     // Space that nothing needs any more. Writing everything again gets rid of it.
     let pages: i64 = file.pragma_query_value(None, "page_count", |row| row.get(0))?;
     let unused: i64 = file.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
@@ -146,12 +159,12 @@ fn write_changes(
     let mut changed = Vec::new();
     for layer in &document.layers {
         for (index, tile) in layer.tiles.filled() {
-            let key = (layer.id, index);
+            let key = (layer.info.id, index);
             if last.stamps.get(&key) == Some(&tile.stamp()) {
                 stamps.insert(key, tile.stamp());
             } else if !tile.is_empty() {
                 stamps.insert(key, tile.stamp());
-                changed.push((layer.id, layer.tiles.place(index), tile));
+                changed.push((layer.info.id, layer.tiles.place(index), tile));
             }
         }
     }
@@ -173,9 +186,10 @@ fn write_changes(
 
     file.execute("DELETE FROM layers", [])?;
     for (place, layer) in document.layers.iter().enumerate() {
+        let LayerInfo { id, name, shown, opacity, blend, locked } = &layer.info;
         file.execute(
-            "INSERT INTO layers VALUES (?1, ?2, ?3)",
-            params![layer.id, place as i64, layer.name],
+            "INSERT INTO layers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, place as i64, name, shown, f64::from(*opacity), blend.name(), locked],
         )?;
     }
 
@@ -187,7 +201,7 @@ fn write_changes(
     put.execute(params!["width", document.width()])?;
     put.execute(params!["height", document.height()])?;
     put.execute(params!["paper", color_text(document.paper)])?;
-    put.execute(params!["active_layer", document.layers.get(document.active).map(|l| l.id)])?;
+    put.execute(params!["active_layer", document.layers.get(document.active).map(|l| l.info.id)])?;
     put.execute(params!["brush", desk.brush.kind.name()])?;
     put.execute(params!["brush_own", desk.own as i64])?;
     put.execute(params!["brush_size", f64::from(desk.brush.size)])?;

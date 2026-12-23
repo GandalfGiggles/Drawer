@@ -12,8 +12,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use brush::{Brush, Kind};
-use canvas::Patch;
-use render::{FrameRate, FrameStats, PanelPicture};
+use canvas::{Alike, LayerInfo, Patch};
+use render::{FrameRate, FrameStats, Lifted, PanelPicture, Part, SelectionPicture};
 
 use crate::motion::Motion;
 use crate::panel_thread::PanelEvent;
@@ -81,6 +81,16 @@ pub struct Show {
     pub fitted: bool,
     pub size: [u32; 2],
     pub paper: [u8; 3],
+    /// What the hand moves, scales or turns.
+    pub lifted: Option<Lifted>,
+    /// The line around a selection while the hand makes it, in pixels of the drawing.
+    pub outline: Vec<[f64; 2]>,
+    /// Somebody wants to have the next picture.
+    #[cfg(test)]
+    pub copy: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    /// How hard the pen pressed the last time, before the hand is counted in. `None`: no pen that
+    /// knows pressure was ever here.
+    pub pen: Option<f32>,
 }
 
 impl Default for Show {
@@ -99,6 +109,11 @@ impl Default for Show {
             fitted: true,
             size: [1, 1],
             paper: [255; 3],
+            lifted: None,
+            outline: Vec::new(),
+            #[cfg(test)]
+            copy: None,
+            pen: None,
         }
     }
 }
@@ -127,8 +142,15 @@ impl Show {
 #[derive(Default)]
 pub struct Fresh {
     pub started: Option<[u32; 2]>,
-    /// By row and column. If a tile changes twice before it is shown, only the last one counts.
-    pub patches: BTreeMap<[u32; 2], Patch>,
+    /// See `News::lift` and `News::selection`.
+    pub lift: Option<Option<([u32; 2], bool)>>,
+    pub selection: Option<Option<SelectionPicture>>,
+    /// By picture, row and column. If a tile changes twice before it is shown, only the last one
+    /// counts.
+    pub patches: BTreeMap<(Part, [u32; 2]), Patch>,
+    /// From now on something floats over the drawing, or not any more. That changes many tiles
+    /// at once. Nothing new is shown until all of them are there, or it would flicker.
+    pub floats: Option<bool>,
     /// When the hand made the newest part of the stroke in here.
     pub hand: Option<Instant>,
     /// More tiles will come without anybody doing something.
@@ -137,15 +159,41 @@ pub struct Fresh {
     pub painted: Duration,
 }
 
+impl Fresh {
+    /// Everything was taken, and nothing more will come by itself.
+    pub fn is_over(&self) -> bool {
+        self.patches.is_empty()
+            && !self.more
+            && self.floats.is_none()
+            && self.lift.is_none()
+            && self.selection.is_none()
+    }
+}
+
 #[derive(Default)]
 pub struct PanelNews {
     pub picture: std::sync::Arc<PanelPicture>,
     pub textures: Vec<egui::TexturesDelta>,
 }
 
+/// What the hand does with the drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Draw,
+    Fill,
+    /// These make selections.
+    Box,
+    Lasso,
+    Wand,
+    /// Moves, scales and turns.
+    Move,
+}
+
 /// What the user can choose.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    pub tool: Tool,
     pub brush: Brush,
     /// Size and opacity of every other brush, first to draw, then to erase.
     pub kept: [[(f32, f32); 5]; 2],
@@ -153,6 +201,10 @@ pub struct Settings {
     pub own: u64,
     /// The panel to make brushes is open.
     pub maker: bool,
+    /// The panel with the layers is open.
+    pub layers: bool,
+    /// For filling, and for selecting by color.
+    pub alike: Alike,
     pub frame_rate: FrameRate,
     /// Quick lines get thinner.
     pub speed_pressure: bool,
@@ -170,6 +222,7 @@ pub const BIGGEST_BRUSH: f32 = 2000.0;
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            tool: Tool::Draw,
             brush: Brush::ink(12.0, [20, 20, 24]),
             kept: [
                 [(12.0, 1.0), (120.0, 1.0), (60.0, 1.0), (10.0, 1.0), (30.0, 1.0)],
@@ -177,6 +230,8 @@ impl Default for Settings {
             ],
             own: 0,
             maker: false,
+            layers: true,
+            alike: Alike { tolerance: 0.15, all_layers: true },
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
             firmness: 0.0,
@@ -194,6 +249,7 @@ impl Settings {
         let (size, opacity) = self.kept[usize::from(erases)][kind as usize];
         self.brush = Brush { kind, size, opacity, erases, ..now };
         self.picking = false;
+        self.tool = Tool::Draw;
     }
 
     /// Takes a brush of the user to draw with.
@@ -219,6 +275,10 @@ pub struct Status {
     pub graphics: String,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// From the lowest to the highest.
+    pub layers: Vec<LayerInfo>,
+    pub active_layer: u32,
+    pub has_selection: bool,
     /// The number of the drawing's state, see `History::state`.
     pub state: u64,
     /// How many jobs that can change the drawing the painter has finished.
@@ -246,6 +306,8 @@ pub enum Question {
     /// The drawing is not saved. What would happen to it?
     Unsaved,
     NewSize([u32; 2]),
+    /// How should the picture look that is made of the drawing?
+    Export,
     /// A crash left this drawing behind, so many minutes ago.
     Recover {
         name: String,
@@ -291,6 +353,11 @@ impl Bell {
             *state = Rung::No;
         }
         rung
+    }
+
+    /// Drawer closes.
+    pub fn is_over(&self) -> bool {
+        *lock(&self.state) == Rung::Quit
     }
 
     /// Sleeps until somebody rings.

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use brush::{Brush, Kind};
-use canvas::{Document, Tile, View, unpack};
+use canvas::{Blend, Document, Tile, View, unpack};
 use rayon::prelude::*;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -40,7 +40,8 @@ pub fn open(path: &Path, desk: Desk) -> Result<Opened, OpenError> {
     if number("application_id")? != APPLICATION {
         return Err(OpenError::NotADrawing);
     }
-    if number("user_version")? > FORMAT {
+    let format = number("user_version")?;
+    if format > FORMAT {
         return Err(OpenError::Newer);
     }
 
@@ -53,7 +54,7 @@ pub fn open(path: &Path, desk: Desk) -> Result<Opened, OpenError> {
     if let Some(paper) = info::<String>(&file, "paper")? {
         document.paper = read_color(&paper).ok_or_else(|| damaged("the paper has no color"))?;
     }
-    read_layers(&file, &mut document)?;
+    read_layers(&file, &mut document, format)?;
     let stamps = read_tiles(&file, &mut document)?;
 
     let id = info(&file, "id")?.unwrap_or_default();
@@ -76,19 +77,30 @@ fn read_color(text: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-fn read_layers(file: &Connection, document: &mut Document) -> Result<(), OpenError> {
+fn read_layers(file: &Connection, document: &mut Document, format: i32) -> Result<(), OpenError> {
     let count: i64 = file.query_row("SELECT count(*) FROM layers", [], |row| row.get(0))?;
     if !(1..=MOST_LAYERS).contains(&count) {
         return Err(damaged("it has no layers"));
     }
-    let mut layers = file.prepare("SELECT id, name FROM layers ORDER BY place")?;
+    // The first kind of file knew nothing but names.
+    let more = if format < 2 { "" } else { ", shown, opacity, blend, locked" };
+    let mut layers = file.prepare(&format!("SELECT id, name{more} FROM layers ORDER BY place"))?;
     let mut rows = layers.query([])?;
     while let Some(row) = rows.next()? {
         let id = u32::try_from(row.get::<_, i64>(0)?).map_err(|_| damaged("a layer is wrong"))?;
-        document.add_layer(id, row.get(1)?);
+        let info = &mut document.add_layer(id, row.get(1)?).info;
+        if format >= 2 {
+            (info.shown, info.locked) = (row.get(2)?, row.get(5)?);
+            info.opacity = row.get::<_, f64>(3)? as f32;
+            let blend = Blend::from_name(&row.get::<_, String>(4)?);
+            info.blend = blend.ok_or_else(|| damaged("a layer is wrong"))?;
+            if !(0.0..=1.0).contains(&info.opacity) {
+                return Err(damaged("a layer is wrong"));
+            }
+        }
     }
     let active = info::<i64>(file, "active_layer")?;
-    let active = document.layers.iter().position(|layer| Some(i64::from(layer.id)) == active);
+    let active = document.layers.iter().position(|layer| Some(i64::from(layer.info.id)) == active);
     document.active = active.unwrap_or(document.layers.len() - 1);
     Ok(())
 }
@@ -109,7 +121,7 @@ fn read_tiles(
                 usize::try_from(row.get::<_, i64>(column)?).map_err(|_| damaged("a wrong place"))
             };
             let layer = number(0)?;
-            let layer = document.layers.iter().position(|l| l.id as usize == layer);
+            let layer = document.layers.iter().position(|l| l.info.id as usize == layer);
             let layer = layer.ok_or_else(|| damaged("a part belongs to no layer"))?;
             let index = document.layers[layer].tiles.index(number(2)?, number(1)?);
             let index = index.ok_or_else(|| damaged("a part is outside of the drawing"))?;
@@ -124,7 +136,7 @@ fn read_tiles(
                 .map_err(|problem: canvas::BadTile| OpenError::Damaged(problem.to_string()))?;
             for ((layer, index, _), tile) in some.drain(..).zip(unpacked) {
                 let layer = &mut document.layers[layer];
-                stamps.insert((layer.id, index), tile.stamp());
+                stamps.insert((layer.info.id, index), tile.stamp());
                 layer.tiles.set(index, Some(tile));
             }
         }

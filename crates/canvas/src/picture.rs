@@ -4,6 +4,7 @@ use rayon::prelude::*;
 
 use crate::document::Document;
 use crate::fast;
+use crate::flat::on_paper;
 use crate::tile::{TILE, TilePixels};
 
 /// 128 pixels, 64, 32 and so on down to 1.
@@ -52,8 +53,25 @@ impl Patch {
         Self(vec![one[0]; Self::LENGTH].into())
     }
 
+    /// Pixels that are multiplied with alpha already.
+    pub fn flat(pixels: &TilePixels) -> Self {
+        Self::made_by(|to| to.copy_from_slice(pixels))
+    }
+
+    /// `make` writes the pixels, multiplied with alpha.
+    pub(crate) fn made_by(make: impl FnOnce(&mut [u32])) -> Self {
+        let mut patch = Self::empty();
+        make(&mut patch.0[..TILE * TILE]);
+        patch.make_smaller_ones();
+        patch
+    }
+
     pub fn fill(&mut self, pixels: &TilePixels) {
         premultiply(&mut self.0[..TILE * TILE], pixels);
+        self.make_smaller_ones();
+    }
+
+    fn make_smaller_ones(&mut self) {
         for level in 1..LEVELS {
             let (above, above_row) = level_place(level - 1);
             let (start, row) = level_place(level);
@@ -64,6 +82,11 @@ impl Patch {
                 halve(to, &from[..2 * to.len()], &from[above_row..][..2 * to.len()]);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u32] {
+        &self.0[..TILE * TILE]
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -115,24 +138,25 @@ pub fn preview(document: &Document, longest_side: u32) -> (u32, u32, Vec<u8>) {
         .unwrap_or(LEVELS as u32 - 1);
     let [width, height] = [document.width(), document.height()].map(|side| (side >> level).max(1));
     let mut picture = document.paper.repeat((width * height) as usize);
-    for layer in &document.layers {
-        let tiles: Vec<_> = layer.tiles.filled().collect();
-        let small: Vec<_> =
-            tiles.par_iter().map(|&(index, tile)| (index, Patch::new(tile.pixels()))).collect();
-        let side = TILE >> level;
-        for (index, patch) in small {
-            let (column, row) = layer.tiles.place(index);
-            for y in 0..side.min((height as usize).saturating_sub(row * side)) {
-                let start = ((row * side + y) * width as usize + column * side) * 3;
-                let space = side.min((width as usize).saturating_sub(column * side));
-                let pixels = picture[start..start + space * 3].as_chunks_mut::<3>().0;
-                for (below, &pixel) in pixels.iter_mut().zip(patch.row(level as usize, y)) {
-                    let [color @ .., alpha] = pixel.to_le_bytes();
-                    for (below, color) in below.iter_mut().zip(color) {
-                        let rest = u32::from(*below) * (255 - u32::from(alpha));
-                        *below = color.saturating_add(((rest + 127) / 255) as u8);
-                    }
-                }
+    let Some(tiles) = document.layers.first().map(|layer| &layer.tiles) else {
+        return (width, height, picture);
+    };
+    let filled = |&index: &usize| document.layers.iter().any(|l| l.tiles.get(index).is_some());
+    let small: Vec<_> = (0..tiles.len())
+        .into_par_iter()
+        .filter(filled)
+        .map(|index| (index, Patch::flat(&on_paper(document, index))))
+        .collect();
+    let side = TILE >> level;
+    for (index, patch) in small {
+        let (column, row) = tiles.place(index);
+        for y in 0..side.min((height as usize).saturating_sub(row * side)) {
+            let start = ((row * side + y) * width as usize + column * side) * 3;
+            let space = side.min((width as usize).saturating_sub(column * side));
+            let pixels = picture[start..start + space * 3].as_chunks_mut::<3>().0;
+            for (to, &pixel) in pixels.iter_mut().zip(patch.row(level as usize, y)) {
+                let [r, g, b, _] = pixel.to_le_bytes();
+                *to = [r, g, b];
             }
         }
     }

@@ -9,15 +9,18 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use brush::{Brush, Kind, Recipe};
-use canvas::{Document, MAX_SIDE, View};
+use canvas::{Document, Join, MAX_SIDE, Placement, Tile, View};
 use input::{Pen, SpeedPressure, StrokePoint, feel};
-use project::Desk;
+use project::{Desk, EXTENSION};
+use render::Lifted;
 
+use crate::edit::Edit;
 use crate::files::{self, FileJob};
 use crate::options::Options;
 use crate::painter::{self, Job};
+use crate::placing::{self, Grip};
 use crate::remember;
-use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, lock};
+use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, Tool, lock};
 use crate::shelf::{self, OwnBrush};
 
 /// One step of the wheel.
@@ -47,8 +50,13 @@ pub enum Message {
         path: PathBuf,
         result: Result<(Box<Document>, Desk), String>,
     },
+    Exported {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
     /// Chosen in the window of the system. `None`: the user did not want to.
     SaveTo(Option<PathBuf>),
+    ExportTo(Option<PathBuf>),
     OpenFrom(Option<PathBuf>),
     FirstPicture,
     /// Time for an autosave.
@@ -107,6 +115,19 @@ pub enum Action {
     Brush,
     /// The next click takes a color, or not any more.
     Pick,
+    Use(Tool),
+    Edit(Edit),
+    /// Draws on this layer.
+    Activate(u32),
+    FillSelection,
+    /// What is moved stays where it is now, or goes back.
+    PutDown,
+    PutBack,
+    /// Flips what is moved, from left to right or upside down.
+    Flip([bool; 2]),
+    /// Asks how and where, or does it again in the same way.
+    Export,
+    ExportAgain,
     Answer(Answer),
 }
 
@@ -118,12 +139,17 @@ pub enum Answer {
     Restore,
     Delete,
     Create([u32; 2]),
+    /// With the paper, or see-through where nothing is drawn.
+    Export {
+        paper: bool,
+    },
 }
 
 /// What only the window can do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
     AskWhereToSave { name: String },
+    AskWhereToExport { name: String },
     AskWhatToOpen,
     Close,
 }
@@ -143,6 +169,10 @@ enum Hold {
     Drawing(Option<SpeedPressure>),
     /// Takes colors from the drawing.
     Picking,
+    /// Goes around what will be selected. Only the first and the last place count for a box.
+    Selecting(Join),
+    /// Moves what is lifted: how it was, where it is held, and where the hand began.
+    Placing(Lifted, Grip, [f64; 2]),
     Moving,
     Turning,
 }
@@ -183,6 +213,10 @@ pub struct Studio {
     /// The button that holds it.
     button: Button,
     path: Option<PathBuf>,
+    /// The last export: where to, and with paper.
+    exported: Option<(PathBuf, bool)>,
+    /// What was chosen for the export that is asked about now.
+    paper: bool,
     /// How many jobs that can change the drawing the painter got.
     changes: u64,
     /// Whether anything was done with this drawing since it was opened or made.
@@ -216,6 +250,8 @@ impl Studio {
             kept: Vec::new(),
             button: Button::Left,
             path: None,
+            exported: None,
+            paper: true,
             changes: 0,
             touched: false,
             saved_state: 0,
@@ -227,7 +263,8 @@ impl Studio {
         studio.remembered = remember::write(&lock(&studio.shared.settings));
         studio.kept.clone_from(&lock(&studio.shared.shelf));
         let [width, height] = options.canvas.map(|side| side.clamp(1, studio.max_side));
-        let document = Document::new(width, height).expect("a possible size");
+        let mut document = Document::new(width, height).expect("a possible size");
+        fill_layers(&mut document, options.layers);
         studio.start(Box::new(document), None);
         studio
     }
@@ -288,6 +325,9 @@ impl Studio {
     /// stopped doing so.
     pub fn pen(&mut self, place: [f64; 2], pen: Pen, touches: bool, at: Instant) -> Option<bool> {
         self.pen = Some(pen);
+        if pen.pressure > 0.0 && touches {
+            lock(&self.shared.show).pen = Some(pen.pressure);
+        }
         self.pointer(Some(place), at);
         if touches == self.pen_touches {
             return None;
@@ -346,6 +386,22 @@ impl Studio {
             Hold::Picking => {
                 let _ = self.painter.send(Job::Pick(show.motion.view().to_canvas(place, window)));
             }
+            Hold::Selecting(_) => {
+                let place = show.motion.view().to_canvas(place, window);
+                if lock(&self.shared.settings).tool == Tool::Box {
+                    let [x, y] = show.outline.first().copied().unwrap_or(place);
+                    show.outline = vec![[x, y], [place[0], y], place, [x, place[1]]];
+                } else if show.outline.last() != Some(&place) {
+                    show.outline.push(place);
+                }
+            }
+            Hold::Placing(lifted, grip, from) => {
+                let to = show.motion.view().to_canvas(place, window);
+                let placement = placing::moved(lifted, *grip, *from, to, !self.held.shift);
+                if let Some(lifted) = &mut show.lifted {
+                    lifted.placement = placement;
+                }
+            }
             Hold::Moving => {
                 if let Some(before) = before {
                     show.motion.drag([place[0] - before[0], place[1] - before[1]], window);
@@ -385,10 +441,15 @@ impl Studio {
             self.hold = Hold::Turning;
         } else if self.held.space || button == Button::Middle {
             self.hold = Hold::Moving;
-        } else if self.held.alt || lock(&self.shared.settings).picking {
+        } else if self.wants_color() {
             let place = show.motion.view().to_canvas(place, show.window());
             let _ = self.painter.send(Job::Pick(place));
             self.hold = Hold::Picking;
+            return true;
+        } else if lock(&self.shared.settings).tool != Tool::Draw {
+            let place = [place, show.motion.view().to_canvas(place, show.window())];
+            drop(show);
+            self.use_tool(place);
             return true;
         } else {
             let mut settings = *lock(&self.shared.settings);
@@ -413,6 +474,44 @@ impl Studio {
         true
     }
 
+    /// `Alt` and a click take a color, unless `Alt` takes something out of the selection.
+    fn wants_color(&self) -> bool {
+        let settings = lock(&self.shared.settings);
+        settings.picking || (self.held.alt && matches!(settings.tool, Tool::Draw | Tool::Fill))
+    }
+
+    /// Everything but drawing. The place is in the window, then in the drawing.
+    fn use_tool(&mut self, [on_screen, place]: [[f64; 2]; 2]) {
+        let settings = *lock(&self.shared.settings);
+        let join = match self.held {
+            Held { shift: true, .. } => Join::Add,
+            Held { alt: true, .. } => Join::Remove,
+            _ => Join::Replace,
+        };
+        let alike = settings.alike;
+        match settings.tool {
+            Tool::Draw => {}
+            Tool::Fill => {
+                let brush = settings.brush;
+                let (color, opacity) = (brush.color, brush.opacity);
+                self.change(Job::Edit(Edit::Fill { place, alike, color, opacity }));
+            }
+            Tool::Wand => self.change(Job::Edit(Edit::SelectAlike { place, alike, join })),
+            Tool::Box | Tool::Lasso => {
+                lock(&self.shared.show).outline = vec![place];
+                self.hold = Hold::Selecting(join);
+            }
+            Tool::Move => {
+                let show = lock(&self.shared.show);
+                if let Some(lifted) = show.lifted {
+                    let view = show.motion.view();
+                    let grip = placing::grip(&lifted, &view, show.window(), on_screen, show.scale);
+                    self.hold = Hold::Placing(lifted, grip, place);
+                }
+            }
+        }
+    }
+
     pub fn button_up(&mut self, button: Button, at: Instant) {
         // Another button, pressed in the middle of a stroke, means nothing.
         if self.is_busy() && button == self.button {
@@ -430,6 +529,11 @@ impl Studio {
             settings.choose(kind, false);
             drop(settings);
             self.shared.refresh_panels();
+        }
+        if let Hold::Selecting(join) = self.hold {
+            self.hold = Hold::Nothing;
+            let corners = std::mem::take(&mut lock(&self.shared.show).outline);
+            self.change(Job::Edit(Edit::Select { corners, join }));
         }
         let firmness = lock(&self.shared.settings).firmness;
         let mut show = lock(&self.shared.show);
@@ -479,12 +583,29 @@ impl Studio {
         if asked && !matches!(action, Action::Answer(_)) {
             return;
         }
+        let needs_hand = matches!(
+            action,
+            Action::Use(_)
+                | Action::Activate(_)
+                | Action::PutDown
+                | Action::PutBack
+                | Action::Flip(_)
+        );
+        if needs_hand && self.is_busy() {
+            // It is still on the drawing.
+            return;
+        }
+        if !self.leaves_lifted(&action) {
+            self.put_down(true);
+        }
         match action {
             Action::New => self.leave(Then::New),
             Action::Open => self.leave(Then::Open),
             Action::Save => self.save(),
             Action::SaveAs => self.ask_where_to_save(),
             Action::SaveNumbered => self.save_numbered(),
+            // While something is moved, only that is taken back.
+            Action::Undo if self.has_lifted() => self.put_down(false),
             Action::Undo => self.change(Job::Undo),
             Action::Redo => self.change(Job::Redo),
             Action::Fit | Action::FullSize | Action::ZoomIn | Action::ZoomOut => {
@@ -551,18 +672,94 @@ impl Studio {
                 self.shared.bell.ring(Rung::Once);
                 self.shared.refresh_panels();
             }
+            Action::Use(tool) => self.use_this(tool),
+            Action::Edit(edit) => self.change(Job::Edit(edit)),
+            Action::Activate(id) => drop(self.painter.send(Job::Activate(id))),
+            Action::FillSelection => {
+                let Brush { color, opacity, .. } = lock(&self.shared.settings).brush;
+                self.change(Job::Edit(Edit::FillSelection { color, opacity }));
+            }
+            Action::PutDown => self.put_down(true),
+            Action::PutBack => self.put_down(false),
+            Action::Flip(sides) => {
+                if let Some(lifted) = &mut lock(&self.shared.show).lifted {
+                    // As it is seen, however it is turned: a flipped piece turns the other way.
+                    let Placement { scale, angle, .. } = &mut lifted.placement;
+                    for (scale, flip) in scale.iter_mut().zip(sides) {
+                        *scale = if flip { -*scale } else { *scale };
+                    }
+                    *angle = -*angle;
+                }
+                self.shared.bell.ring(Rung::Once);
+            }
+            Action::Export => self.ask(Some(Question::Export)),
+            Action::ExportAgain => match self.exported.clone() {
+                Some((path, paper)) => self.export(path, paper),
+                None => self.ask(Some(Question::Export)),
+            },
             Action::Answer(answer) => self.answer(answer),
         }
     }
 
+    // Tools
+
+    fn has_lifted(&self) -> bool {
+        lock(&self.shared.settings).tool == Tool::Move
+    }
+
+    /// Whether something that is moved can stay in the hand while this happens.
+    fn leaves_lifted(&self, action: &Action) -> bool {
+        use Action::{Answer, Fit, Flip, FullSize, PutBack, PutDown, Undo, Use, ZoomIn, ZoomOut};
+        let same = matches!(
+            action,
+            Fit | FullSize | ZoomIn | ZoomOut | Undo | PutDown | PutBack | Flip(_) | Answer(_)
+        );
+        same || *action == Use(Tool::Move)
+    }
+
+    fn use_this(&mut self, tool: Tool) {
+        let mut settings = lock(&self.shared.settings);
+        let before = std::mem::replace(&mut settings.tool, tool);
+        settings.picking = false;
+        drop(settings);
+        if tool == Tool::Move && before != tool {
+            let _ = self.painter.send(Job::Lift);
+        }
+        self.shared.bell.ring(Rung::Once);
+        self.shared.refresh_panels();
+    }
+
+    /// Ends moving, if something is moved. `stays`: at its new place.
+    fn put_down(&mut self, stays: bool) {
+        if !self.has_lifted() {
+            return;
+        }
+        lock(&self.shared.settings).tool = Tool::Draw;
+        let lifted = lock(&self.shared.show).lifted.take();
+        let placement = lifted.filter(|_| stays).map(|lifted| lifted.placement);
+        self.hold = Hold::Nothing;
+        self.change(Job::Land(placement));
+        self.shared.refresh_panels();
+    }
+
+    fn export(&mut self, path: PathBuf, paper: bool) {
+        self.exported = Some((path.clone(), paper));
+        let files = self.files.clone();
+        self.copy(move |document, _| {
+            let _ = files.send(FileJob::Export { document, path, paper });
+        });
+    }
+
     /// The user wants to close the window, or opened a file from outside.
     pub fn close(&mut self) {
+        self.put_down(true);
         // Closing a second time must not lose the drawing either: the question stays.
         self.ask(None);
         self.leave(Then::Close);
     }
 
     pub fn open_this(&mut self, path: PathBuf) {
+        self.put_down(true);
         self.leave(Then::OpenThis(path));
     }
 
@@ -745,6 +942,11 @@ impl Studio {
             Answer::Delete => {
                 let _ = self.files.send(FileJob::DeleteOrphan);
             }
+            Answer::Export { paper } => {
+                self.paper = paper;
+                let name = self.name();
+                self.wishes.push_back(Wish::AskWhereToExport { name });
+            }
             Answer::Create([width, height]) => {
                 let most = self.max_side;
                 match Document::new(width, height) {
@@ -767,9 +969,14 @@ impl Studio {
         }
     }
 
-    fn ask_where_to_save(&mut self) {
+    /// Without folder and ending.
+    fn name(&self) -> String {
         let name = self.path.as_ref().and_then(|path| path.file_stem());
-        let name = name.map_or("Drawing".into(), |name| name.to_string_lossy()).into_owned();
+        name.map_or("Drawing".into(), |name| name.to_string_lossy()).into_owned()
+    }
+
+    fn ask_where_to_save(&mut self) {
+        let name = self.name();
         self.wishes.push_back(Wish::AskWhereToSave { name });
     }
 
@@ -827,7 +1034,7 @@ impl Studio {
             settings.brush = Brush { size, opacity, color, ..settings.brush };
         }
         self.clear_recovery();
-        self.path = None;
+        (self.path, self.exported) = (None, None);
         self.saved_state = 0;
         self.then = None;
         let _ = self.painter.send(Job::Start(document));
@@ -868,6 +1075,18 @@ impl Studio {
                     "The copy could not be saved: {problem}."
                 )))),
             },
+            Message::Exported { path, result } => match result {
+                Ok(()) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.shared.note(format!("Exported {name}"));
+                }
+                Err(problem) => {
+                    self.exported = None;
+                    self.ask(Some(Question::Problem(format!(
+                        "The picture could not be exported: {problem}."
+                    ))));
+                }
+            },
             Message::Opened { path, result } => match result {
                 Ok((document, _)) if document.width().max(document.height()) > self.max_side => {
                     let _ = self.files.send(FileJob::Forget);
@@ -886,9 +1105,13 @@ impl Studio {
                     self.ask(Some(Question::Problem(format!("Can't open {name}: {problem}."))));
                 }
             },
-            Message::SaveTo(Some(path)) => self.save_to(files::with_ending(path)),
+            Message::SaveTo(Some(path)) => self.save_to(files::with_ending(path, EXTENSION)),
             // Then whatever comes next must not happen either.
             Message::SaveTo(None) => self.then = None,
+            Message::ExportTo(Some(path)) => {
+                self.export(files::with_ending(path, "png"), self.paper);
+            }
+            Message::ExportTo(None) => {}
             Message::OpenFrom(Some(path)) => self.go_on(Then::OpenThis(path)),
             Message::OpenFrom(None) => {}
             Message::Hand(hand, at) => match hand {
@@ -937,6 +1160,27 @@ impl Studio {
             Message::Changed | Message::FirstPicture | Message::Stop(_) => {}
         }
     }
+}
+
+/// For speed tests: this many layers, all of them full of see-through paint. The one in the middle
+/// is drawn on.
+fn fill_layers(document: &mut Document, count: u32) {
+    if count < 2 {
+        return;
+    }
+    for i in 0..count as usize {
+        if i > 0 {
+            document.new_layer();
+        }
+        for index in 0..document.layers[i].tiles.len() {
+            let mut tile = Tile::empty();
+            for (at, pixel) in Tile::change(&mut tile).iter_mut().enumerate() {
+                *pixel = 0x5f00_0000 | (at * 977 + i * 5_000_011 + index * 31) as u32 & 0x00ff_ffff;
+            }
+            document.layers[i].tiles.set(index, Some(tile));
+        }
+    }
+    document.active = count as usize / 2;
 }
 
 fn middle([left, top, right, bottom]: [f64; 4]) -> [f64; 2] {

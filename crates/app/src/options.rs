@@ -30,6 +30,10 @@ pub struct Options {
     /// Threads that paint, such as 2 to see how a weaker computer does.
     pub threads: Option<usize>,
     pub canvas: [u32; 2],
+    /// So many layers, all of them full, to see how fast that is.
+    pub layers: u32,
+    /// The speed test moves the active layer instead of drawing.
+    pub moves: bool,
 }
 
 impl Default for Options {
@@ -47,6 +51,8 @@ impl Default for Options {
             recovery: None,
             threads: None,
             canvas: [4000, 4000],
+            layers: 1,
+            moves: false,
         }
     }
 }
@@ -77,6 +83,8 @@ impl Options {
                     options.kind = kind.ok_or("--kind needs ink, soft, textured or pencil")?;
                 }
                 "--threads" => options.threads = Some(number(name, &value()?, 1, 16)?),
+                "--layers" => options.layers = number(name, &value()?, 1, 100)?,
+                "--move" => options.moves = true,
                 "--canvas" => options.canvas = size(name, &value()?)?,
                 _ if name.starts_with("--") => return Err(format!("don't know {name}")),
                 _ => options.open = Some(word.into()),

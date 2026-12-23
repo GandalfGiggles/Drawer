@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::shared::{Shared, lock};
-use crate::studio::{Hand, Message, Tell};
+use crate::shared::{Shared, Tool, lock};
+use crate::studio::{Action, Hand, Message, Tell};
 
 /// A good mouse says 1000 times a second where it is.
 const EVERY: Duration = Duration::from_millis(1);
@@ -18,10 +18,16 @@ pub struct Robot {
 }
 
 impl Robot {
-    pub fn start(shared: &Arc<Shared>, tell: &Tell) -> Self {
+    pub fn start(shared: &Arc<Shared>, tell: &Tell, moves: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, tell, over) = (Arc::clone(shared), Arc::clone(tell), Arc::clone(&stop));
-        let run = move || scribble(&shared, &tell, &over);
+        let run = move || {
+            if moves {
+                let actions = vec![Action::Use(Tool::Move)];
+                tell(Message::Panels { output: Box::default(), actions });
+            }
+            scribble(&shared, &tell, &over);
+        };
         let thread = std::thread::Builder::new().name("robot".to_owned()).spawn(run);
         Self { stop, thread: Some(thread.expect("threads can be started")) }
     }

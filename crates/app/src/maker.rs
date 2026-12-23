@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use brush::{Brush, Grain, Kind, Recipe, Shape, Stroke, Tip};
-use canvas::{Document, pixel_parts};
+use canvas::{Around, Document, pixel_parts};
 use egui::{
     Color32, ColorImage, Pos2, Rect, Sense, Slider, TextureHandle, TextureOptions, Ui, vec2,
 };
@@ -204,11 +204,12 @@ fn draw_line(recipe: Recipe, [width, height]: [u32; 2]) -> ColorImage {
         let y = high * (0.5 + 5.0 * t * (t - 0.5) * (t - 1.0));
         StrokePoint { pressure: t, ..StrokePoint::mouse(wide * (0.1 + 0.8 * t), y, 0.0) }
     };
+    let around = Around::new(&document);
     alone.install(|| {
         let mut stroke = Stroke::new(&document, brush, point(0));
         (1..=60).for_each(|i| stroke.add(point(i)));
         stroke.finish();
-        stroke.draw(&mut document);
+        stroke.draw(&mut document, &around);
     });
     let tiles = &document.layers[0].tiles;
     let pixels = (0..height as usize).flat_map(|y| {

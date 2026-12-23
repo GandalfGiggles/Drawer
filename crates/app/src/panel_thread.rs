@@ -127,6 +127,10 @@ fn run(
             now.brush.recipe = settings.brush.recipe;
         }
         now.maker ^= settings.maker != before.maker;
+        now.layers ^= settings.layers != before.layers;
+        if settings.alike != before.alike {
+            now.alike = settings.alike;
+        }
         if settings.frame_rate != before.frame_rate {
             now.frame_rate = settings.frame_rate;
         }

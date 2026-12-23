@@ -113,7 +113,7 @@ impl Headless {
                 let shared = self.crew.shared();
                 let show = lock(&shared.show);
                 let fresh = lock(&shared.fresh);
-                if fresh.patches.is_empty() && !fresh.more && !show.motion.is_moving() {
+                if fresh.is_over() && !show.motion.is_moving() {
                     return Ok(());
                 }
             }
@@ -184,9 +184,12 @@ mod tests {
 
     use canvas::pixel_parts;
     use input::Pen;
+    use render::Lifted;
 
     use super::*;
-    use crate::shared::Question;
+    use crate::edit::Edit;
+    use crate::placing;
+    use crate::shared::{Question, Tool};
     use crate::studio::{Action, Answer, Button, Wish};
 
     const SIZE: [u32; 2] = [1200, 800];
@@ -217,7 +220,7 @@ mod tests {
             && [a.width(), a.height()] == [b.width(), b.height()]
             && a.layers.len() == b.layers.len()
             && a.layers.iter().zip(&b.layers).all(|(a, b)| {
-                (a.id, &a.name) == (b.id, &b.name)
+                a.info == b.info
                     && (0..a.tiles.len()).all(|i| match (a.tiles.get(i), b.tiles.get(i)) {
                         (Some(a), Some(b)) => a.pixels()[..] == b.pixels()[..],
                         (None, None) => true,
@@ -744,6 +747,82 @@ mod tests {
         write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
     }
 
+    /// `DRAWER_LAYERS=folder cargo test --release -p app -- --ignored layer_samples`
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    fn layer_samples() {
+        let folder = PathBuf::from(std::env::var_os("DRAWER_LAYERS").expect("a folder"));
+        let options = Options { canvas: [2000, 1400], ..Default::default() };
+        let mut drawer = Headless::start([1920, 1200], 1.0, &options).unwrap();
+        let picture = |drawer: &mut Headless, name: &str| {
+            drawer.settle().unwrap();
+            drawer.crew.shared().refresh_panels();
+            std::thread::sleep(Duration::from_millis(300));
+            let (sender, answer) = channel();
+            lock(&drawer.crew.shared().show).copy = Some(sender);
+            drawer.crew.shared().bell.ring(crate::shared::Rung::Once);
+            let colors = answer.recv_timeout(PATIENCE).unwrap();
+            write_png(&folder.join(name), [1920, 1200], &colors).unwrap();
+        };
+        let ink = |drawer: &mut Headless, size: f32, color: [u8; 3]| {
+            act(drawer, Action::Choose(brush::Kind::Ink));
+            lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(size, color);
+        };
+        let name = |drawer: &mut Headless, name: &str| {
+            drawer.document().unwrap();
+            let id = lock(&drawer.crew.shared().status).active_layer;
+            act(drawer, Action::Edit(Edit::Name(id, name.to_owned())));
+            id
+        };
+        let round = |x: f64, y: f64, wide: f64, high: f64| -> Vec<[f64; 2]> {
+            let turn = |i: i32| f64::from(i) / 60.0 * std::f64::consts::TAU;
+            (0..=62).map(|i| [x + wide * turn(i).cos(), y + high * turn(i).sin()]).collect()
+        };
+        // Lines above, colors below.
+        let color = name(&mut drawer, "Color");
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        name(&mut drawer, "Lines");
+        ink(&mut drawer, 14.0, [30, 30, 40]);
+        drawer.line(&round(700.0, 700.0, 330.0, 300.0), [2500.0; 2]);
+        drawer.line(&round(590.0, 620.0, 40.0, 60.0), [2500.0; 2]);
+        drawer.line(&round(810.0, 620.0, 40.0, 60.0), [2500.0; 2]);
+        drawer.line(&[[560.0, 820.0], [700.0, 890.0], [840.0, 820.0]], [2500.0; 2]);
+        act(&mut drawer, Action::Activate(color));
+        for (place, paint) in [
+            ([700.0, 480.0], [250, 200, 90]),
+            ([590.0, 620.0], [90, 170, 230]),
+            ([810.0, 620.0], [90, 170, 230]),
+        ] {
+            lock(&drawer.crew.shared().settings).brush.color = paint;
+            act(&mut drawer, Action::Use(Tool::Fill));
+            drag(&mut drawer, &[place]);
+        }
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        let shadow = name(&mut drawer, "Shadow");
+        act(&mut drawer, Action::Edit(Edit::Blend(shadow, canvas::Blend::Multiply)));
+        act(&mut drawer, Action::Edit(Edit::Opacity(shadow, 0.6)));
+        act(&mut drawer, Action::Use(Tool::Lasso));
+        drag(&mut drawer, &round(860.0, 760.0, 150.0, 210.0));
+        lock(&drawer.crew.shared().settings).brush.color = [170, 120, 200];
+        act(&mut drawer, Action::FillSelection);
+        picture(&mut drawer, "stage-5-selection.png");
+        act(&mut drawer, Action::Edit(Edit::SelectNothing));
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        name(&mut drawer, "Star");
+        ink(&mut drawer, 26.0, [220, 60, 80]);
+        let star = |i: i32| {
+            let turn = f64::from(i * 2) / 5.0 * std::f64::consts::TAU;
+            [1450.0 + 190.0 * turn.sin(), 620.0 - 190.0 * turn.cos()]
+        };
+        drawer.line(&(0..=5).map(star).collect::<Vec<_>>(), [2500.0; 2]);
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.document().unwrap();
+        drag(&mut drawer, &[[1450.0, 620.0], [1480.0, 760.0]]);
+        drag(&mut drawer, &[[1480.0, 380.0], [1580.0, 400.0]]);
+        picture(&mut drawer, "stage-5-moving.png");
+        drawer.crew.stop();
+    }
+
     /// `DRAWER_OWN=file.png cargo test --release -p app -- --ignored own_brush_samples`
     #[test]
     #[ignore = "writes a picture to look at"]
@@ -841,6 +920,332 @@ mod tests {
         drawer.settle().unwrap();
         let screen = drawer.crew.stop().unwrap();
         write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
+    }
+
+    fn to_window(drawer: &Headless, place: [f64; 2]) -> [f64; 2] {
+        let show = lock(&drawer.crew.shared().show);
+        show.motion.view().to_window(place, show.window())
+    }
+
+    /// Presses at the first place of the drawing, moves to all others and lets go.
+    fn drag(drawer: &mut Headless, places: &[[f64; 2]]) {
+        for (i, &place) in places.iter().enumerate() {
+            let place = to_window(drawer, place);
+            drawer.hand(Hand::Move(place));
+            if i == 0 {
+                drawer.hand(Hand::Down);
+            }
+        }
+        drawer.hand(Hand::Up);
+    }
+
+    /// What the screen shows at these places of the drawing.
+    fn on_screen(drawer: &mut Headless, places: &[[f64; 2]]) -> Vec<[u8; 3]> {
+        // The ring of the brush would be in the way.
+        drawer.crew.studio.mouse(None, drawer.time);
+        drawer.settle().unwrap();
+        let places: Vec<_> = places.iter().map(|&place| to_window(drawer, place)).collect();
+        // One more picture with everything in it, then a copy of it.
+        let (sender, answer) = channel();
+        lock(&drawer.crew.shared().show).copy = Some(sender);
+        drawer.crew.shared().bell.ring(crate::shared::Rung::Once);
+        let colors = answer.recv_timeout(PATIENCE).unwrap();
+        let color = |[x, y]: [f64; 2]| {
+            let at = (y as usize * SIZE[0] as usize + x as usize) * 3;
+            [colors[at], colors[at + 1], colors[at + 2]]
+        };
+        places.into_iter().map(color).collect()
+    }
+
+    fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2)
+    }
+
+    /// The colors of the drawing on its paper.
+    fn on_paper(document: &Document, place: [f64; 2]) -> [u8; 3] {
+        document.color_at(place).unwrap()
+    }
+
+    const RED: [u8; 3] = [200, 30, 40];
+    const BLUE: [u8; 3] = [20, 60, 210];
+
+    fn paint(drawer: &mut Headless, color: [u8; 3]) {
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(120.0, color);
+    }
+
+    #[test]
+    fn layers_are_seen_as_they_are_ordered() {
+        let mut drawer = start([1700, 1600]);
+        let both = [800.0, 700.0];
+        paint(&mut drawer, RED);
+        drawer.line(&[[400.0, 700.0], [1200.0, 700.0]], [5000.0; 2]);
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        paint(&mut drawer, BLUE);
+        drawer.line(&[[800.0, 400.0], [800.0, 1100.0]], [5000.0; 2]);
+        assert_eq!(on_screen(&mut drawer, &[both, [500.0, 700.0]]), [BLUE, RED]);
+        let status = lock(&drawer.crew.shared().status).clone();
+        let [lower, upper] = [status.layers[0].id, status.layers[1].id];
+        assert_eq!(status.active_layer, upper);
+
+        // Drawing on the lower one goes under the upper one.
+        act(&mut drawer, Action::Activate(lower));
+        paint(&mut drawer, RED);
+        drawer.line(&[both, [900.0, 700.0]], [5000.0; 2]);
+        assert_eq!(on_screen(&mut drawer, &[both]), [BLUE]);
+
+        act(&mut drawer, Action::Edit(Edit::Blend(upper, canvas::Blend::Multiply)));
+        let dark = [0, 1, 2].map(|i| (f32::from(RED[i]) * f32::from(BLUE[i]) / 255.0) as u8);
+        let seen = on_screen(&mut drawer, &[both])[0];
+        assert!(near(seen, dark), "{seen:?} {dark:?}");
+        act(&mut drawer, Action::Edit(Edit::Show(upper, false)));
+        assert_eq!(on_screen(&mut drawer, &[both, [800.0, 500.0]]), [RED, [255; 3]]);
+
+        // Nothing is drawn where nobody would see it.
+        act(&mut drawer, Action::Activate(upper));
+        let (_, state) = drawer.document().unwrap();
+        drawer.line(&[both, [900.0, 700.0]], [5000.0; 2]);
+        assert_eq!(drawer.document().unwrap().1, state);
+
+        // A slider that moves is one step.
+        act(&mut drawer, Action::Edit(Edit::Show(upper, true)));
+        for i in 0..20 {
+            act(&mut drawer, Action::Edit(Edit::Opacity(upper, 1.0 - i as f32 / 20.0)));
+        }
+        act(&mut drawer, Action::Undo);
+        let (document, _) = drawer.document().unwrap();
+        assert_eq!(document.layers[1].info.opacity, 1.0);
+        assert!(document.layers[1].info.shown);
+        // Back to the begin, and forward again.
+        for _ in 0..30 {
+            act(&mut drawer, Action::Undo);
+        }
+        let (document, state) = drawer.document().unwrap();
+        assert_eq!((document.layers.len(), state), (1, 0));
+        assert_eq!(on_screen(&mut drawer, &[both]), [[255; 3]]);
+        for _ in 0..30 {
+            act(&mut drawer, Action::Redo);
+        }
+        act(&mut drawer, Action::Edit(Edit::MergeDown));
+        let (document, _) = drawer.document().unwrap();
+        assert_eq!(document.layers.len(), 1);
+        let seen = on_screen(&mut drawer, &[both, [500.0, 700.0]]);
+        assert_eq!(seen, [both, [500.0, 700.0]].map(|place| on_paper(&document, place)));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn selections_keep_everything_inside() {
+        let mut drawer = start([1700, 1600]);
+        act(&mut drawer, Action::Use(Tool::Box));
+        drag(&mut drawer, &[[500.0, 500.0], [700.0, 620.0], [900.0, 800.0]]);
+        act(&mut drawer, Action::Use(Tool::Lasso));
+        drawer.crew.studio.held.shift = true;
+        drag(&mut drawer, &[[1000.0, 500.0], [1200.0, 500.0], [1200.0, 800.0], [1000.0, 800.0]]);
+        drawer.crew.studio.held.shift = false;
+        drawer.document().unwrap();
+        assert!(lock(&drawer.crew.shared().status).has_selection);
+        act(&mut drawer, Action::Choose(brush::Kind::Ink));
+        paint(&mut drawer, RED);
+        drawer.line(&[[300.0, 650.0], [1400.0, 650.0]], [5000.0; 2]);
+        let places = [[400.0, 650.0], [700.0, 650.0], [950.0, 650.0], [1100.0, 650.0]];
+        let white = [255; 3];
+        assert_eq!(on_screen(&mut drawer, &places), [white, RED, white, RED]);
+
+        // Filling stays in there too.
+        lock(&drawer.crew.shared().settings).brush.color = BLUE;
+        act(&mut drawer, Action::Use(Tool::Fill));
+        drag(&mut drawer, &[[700.0, 520.0]]);
+        let places = [[700.0, 520.0], [700.0, 480.0], [700.0, 650.0], [1100.0, 520.0]];
+        assert_eq!(on_screen(&mut drawer, &places), [BLUE, white, RED, white]);
+
+        // Everything else is cleared.
+        act(&mut drawer, Action::Edit(Edit::InvertSelection));
+        act(
+            &mut drawer,
+            Action::Edit(Edit::SelectAlike {
+                place: [700.0, 520.0],
+                alike: canvas::Alike { tolerance: 0.1, all_layers: true },
+                join: canvas::Join::Replace,
+            }),
+        );
+        act(&mut drawer, Action::Edit(Edit::Clear));
+        act(&mut drawer, Action::Edit(Edit::SelectNothing));
+        let seen = on_screen(&mut drawer, &[[700.0, 520.0], [700.0, 650.0]]);
+        assert_eq!(seen, [white, RED]);
+        assert!(!lock(&drawer.crew.shared().status).has_selection);
+        // A click with a selecting tool selects nothing.
+        act(&mut drawer, Action::Edit(Edit::SelectAll));
+        act(&mut drawer, Action::Use(Tool::Box));
+        drag(&mut drawer, &[[700.0, 520.0]]);
+        assert!(drawer.document().unwrap().0.selection.is_none());
+        drawer.crew.stop();
+    }
+
+    /// While something is moved the graphics chip shows it, and at the end the processor
+    /// calculates it. Both have to be the same.
+    #[test]
+    fn what_is_moved_looks_the_same_before_and_after() {
+        let mut drawer = start([1700, 1600]);
+        paint(&mut drawer, RED);
+        drawer.line(&[[300.0, 700.0], [1400.0, 700.0]], [5000.0; 2]);
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        paint(&mut drawer, BLUE);
+        drawer.line(&[[500.0, 650.0], [900.0, 650.0]], [5000.0; 2]);
+        act(&mut drawer, Action::Edit(Edit::Opacity(2, 0.8)));
+        act(&mut drawer, Action::Edit(Edit::Blend(2, canvas::Blend::Multiply)));
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        paint(&mut drawer, [30, 160, 60]);
+        drawer.line(&[[850.0, 300.0], [850.0, 1200.0]], [5000.0; 2]);
+        act(&mut drawer, Action::Edit(Edit::Opacity(3, 0.6)));
+        act(&mut drawer, Action::Edit(Edit::Blend(3, canvas::Blend::Screen)));
+        let (before, state) = drawer.document().unwrap();
+        let id = before.layers[1].info.id;
+        act(&mut drawer, Action::Activate(id));
+
+        let places: Vec<_> = (0..2000)
+            .map(|i| [330.0 + f64::from(i * 53 % 1050), 420.0 + f64::from(i * 37 % 611)])
+            .collect();
+        let first = on_screen(&mut drawer, &places);
+        act(&mut drawer, Action::Use(Tool::Move));
+        let lifted = on_screen(&mut drawer, &places);
+        let differ = |a: &[[u8; 3]], b: &[[u8; 3]], box_around: Option<Lifted>| {
+            // The box and its handles are only there while something is moved.
+            let free = |place: [f64; 2]| {
+                let Some(Lifted { bounds, placement, .. }) = box_around else { return true };
+                let [x, y] = placement.back(bounds, place);
+                let [left, top, right, bottom] = bounds.map(|side| side as f64);
+                let out = (left - x).max(x - right).max(top - y).max(y - bottom);
+                out.abs() > 12.0
+            };
+            let all = a.iter().zip(b).zip(&places);
+            all.filter(|((a, b), place)| free(**place) && !near(**a, **b)).count()
+        };
+        let held = |drawer: &Headless| lock(&drawer.crew.shared().show).lifted;
+        assert_eq!(differ(&first, &lifted, held(&drawer)), 0);
+
+        // Back is really back, also with Undo.
+        drag(&mut drawer, &[[700.0, 650.0], [800.0, 900.0]]);
+        act(&mut drawer, Action::Undo);
+        assert_eq!(drawer.document().unwrap().1, state);
+        assert_eq!(on_screen(&mut drawer, &places), first);
+        assert_eq!(lock(&drawer.crew.shared().settings).tool, Tool::Draw);
+
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.document().unwrap();
+        drag(&mut drawer, &[[700.0, 650.0], [800.0, 760.0]]);
+        // Turns, and one corner gets bigger.
+        let middle = lock(&drawer.crew.shared().show).lifted.unwrap().placement.middle;
+        drag(&mut drawer, &[[middle[0], middle[1] - 200.0], [middle[0] + 90.0, middle[1] - 180.0]]);
+        let corner = placing::handles(&lock(&drawer.crew.shared().show).lifted.unwrap())[2].1;
+        drag(&mut drawer, &[corner, [corner[0] + 60.0, corner[1] + 40.0]]);
+        act(&mut drawer, Action::Flip([true, false]));
+        let moving = on_screen(&mut drawer, &places);
+        assert!(differ(&first, &moving, None) > 300);
+        let box_around = held(&drawer);
+        // Nothing is in the drawing yet, and drawing files don't get half a thing.
+        assert!(same(&before, &drawer.document().unwrap().0));
+        act(&mut drawer, Action::PutDown);
+        let landed = on_screen(&mut drawer, &places);
+        // The chip is less exact at soft edges.
+        let count = differ(&moving, &landed, box_around);
+        assert!(count < 12, "{count}");
+        let (document, after) = drawer.document().unwrap();
+        assert_ne!(after, state);
+        let wanted: Vec<_> = places.iter().map(|&place| on_paper(&document, place)).collect();
+        // Seen from a little further away, edges are softer.
+        let count = differ(&landed, &wanted, None);
+        assert!(count < 60, "{count}");
+        act(&mut drawer, Action::Undo);
+        assert!(same(&before, &drawer.document().unwrap().0));
+        assert_eq!(on_screen(&mut drawer, &places), first);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn moving_ends_when_something_else_begins() {
+        let folder = Folder::new("landing");
+        let mut drawer = start([1700, 1600]);
+        let tool = |drawer: &Headless| lock(&drawer.crew.shared().settings).tool;
+        // There is nothing to move yet.
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.document().unwrap();
+        assert_eq!(tool(&drawer), Tool::Draw);
+
+        paint(&mut drawer, RED);
+        drawer.line(&[[500.0, 600.0], [700.0, 600.0]], [5000.0; 2]);
+        act(
+            &mut drawer,
+            Action::Edit(Edit::Select {
+                corners: vec![[400.0, 400.0], [600.0, 400.0], [600.0, 800.0], [400.0, 800.0]],
+                join: canvas::Join::Replace,
+            }),
+        );
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.document().unwrap();
+        drag(&mut drawer, &[[550.0, 600.0], [550.0, 1000.0]]);
+        // A saved file has it at its new place.
+        act(&mut drawer, Action::Save);
+        assert_eq!(tool(&drawer), Tool::Draw);
+        drawer.save(&folder.0.join("a.drawer")).unwrap();
+        let saved = project::open(&folder.0.join("a.drawer"), desk()).unwrap().document;
+        let white = [255; 3];
+        let places = [[550.0, 600.0], [550.0, 1000.0], [650.0, 600.0]];
+        assert_eq!(places.map(|place| on_paper(&saved, place)), [white, RED, RED]);
+        assert_eq!(on_screen(&mut drawer, &places), [white, RED, RED]);
+
+        // Closing in the middle of it asks, and keeps it.
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.document().unwrap();
+        drag(&mut drawer, &[[550.0, 1000.0], [550.0, 1200.0]]);
+        drawer.crew.studio.close();
+        assert_eq!(question(&drawer), Some(Question::Unsaved));
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        let (document, _) = drawer.document().unwrap();
+        assert_eq!(on_paper(&document, [550.0, 1200.0]), RED);
+        // Drawer can stop while something is in the hand.
+        act(&mut drawer, Action::Use(Tool::Move));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_picture_can_be_exported() {
+        let folder = Folder::new("export");
+        let mut drawer = start([300, 200]);
+        paint(&mut drawer, RED);
+        drawer.line(&[[100.0, 100.0], [200.0, 100.0]], [5000.0; 2]);
+        act(&mut drawer, Action::ExportAgain);
+        assert_eq!(question(&drawer), Some(Question::Export));
+        act(&mut drawer, Action::Answer(Answer::Export { paper: false }));
+        let name = "Drawing".to_owned();
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::AskWhereToExport { name }));
+        drawer.crew.studio.hear(Message::ExportTo(Some(folder.0.join("cat"))));
+        let file = folder.0.join("cat.png");
+        let look = |drawer: &mut Headless| {
+            let done = drawer.wait_for(|m| matches!(m, Message::Exported { .. })).unwrap();
+            assert!(matches!(done, Message::Exported { result: Ok(()), .. }));
+            drawer.crew.studio.hear(done);
+            let read = std::io::BufReader::new(std::fs::File::open(&file).unwrap());
+            let mut read = png::Decoder::new(read).read_info().unwrap();
+            let mut pixels = vec![0; read.output_buffer_size().unwrap()];
+            let info = read.next_frame(&mut pixels).unwrap();
+            assert_eq!((info.width, info.height), (300, 200));
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            pixels
+        };
+        let pixels = look(&mut drawer);
+        assert_eq!(pixels[..4], [0; 4]);
+        let middle = (100 * 300 + 150) * 4;
+        assert_eq!(pixels[middle..middle + 4], [200, 30, 40, 255]);
+        // Once more, without any question.
+        act(&mut drawer, Action::Undo);
+        act(&mut drawer, Action::ExportAgain);
+        assert_eq!((question(&drawer), drawer.crew.studio.wish()), (None, None));
+        assert!(look(&mut drawer).iter().all(|&byte| byte == 0));
+        // It is no save.
+        drawer.line(&[[100.0, 100.0], [200.0, 100.0]], [5000.0; 2]);
+        drawer.document().unwrap();
+        assert!(drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
     }
 
     /// How wide the line is in this column of the drawing.

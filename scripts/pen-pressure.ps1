@@ -59,7 +59,12 @@ Copy-Item "$Tablet\Presets" $copy -Recurse
 
 # 2. The plugin.
 New-Item -ItemType Directory -Force $plugin | Out-Null
-Expand-Archive "$from\WindowsInk.zip" $plugin -Force
+# OpenTabletDriver may be using the files right now, so equal ones are left alone.
+$same = 'WindowsInk.dll', 'VMulti.dll', 'VoiD.dll' | Where-Object {
+    (Test-Path "$plugin\$_") -and
+    (Get-FileHash "$plugin\$_").Hash -eq (Get-FileHash "$from\windows-ink\$_").Hash
+}
+if (@($same).Count -ne 3) { Expand-Archive "$from\WindowsInk.zip" $plugin -Force }
 $about = [ordered]@{
     Name = 'Windows Ink'; Owner = 'Kuuuube'; Description = 'Windows Ink Output Mode'
     PluginVersion = '0.5.5'; SupportedDriverVersion = '0.6.8.0'
@@ -73,8 +78,33 @@ $plain = New-Object Text.UTF8Encoding $false
 '2. The Windows Ink plugin is in its place'
 
 # 3. A preset of its own: the settings of now, but with pressure and without SteadyClick.
+# A pen button that changes the preset would switch the pressure off by accident. Such a button
+# becomes an ordinary one, only in this preset.
+function Set-PlainButtons($Settings) {
+    $changed = 0
+    foreach ($each in $Settings.Profiles) {
+        $buttons = $each.Bindings.PenButtons
+        for ($i = 0; $i -lt $buttons.Count; $i++) {
+            if ($buttons[$i].Path -eq 'OpenTabletDriver.Desktop.Binding.PresetBinding') {
+                $buttons[$i] = [pscustomobject]@{
+                    Path = 'OpenTabletDriver.Desktop.Binding.AdaptiveBinding'
+                    Settings = @([pscustomobject]@{ Property = 'Binding'; Value = "Button $($i + 1)" })
+                    Enable = $true
+                }
+                $changed++
+            }
+        }
+    }
+    $changed
+}
 if (Test-Path $preset) {
-    '3. The preset "Drawing" is there already and stays as it is'
+    $settings = Get-Content $preset -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (Set-PlainButtons $settings) {
+        [IO.File]::WriteAllText($preset, ($settings | ConvertTo-Json -Depth 30), $plain)
+        '3. The preset "Drawing" is there already. Its pen buttons no longer switch the preset'
+    } else {
+        '3. The preset "Drawing" is there already and stays as it is'
+    }
 } else {
     $settings = Get-Content "$Tablet\settings.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($each in $settings.Profiles) {
@@ -90,6 +120,7 @@ if (Test-Path $preset) {
             if ($filter.Path -eq 'SteadyClick.SteadyClickFilter') { $filter.Enable = $false }
         }
     }
+    $null = Set-PlainButtons $settings
     [IO.File]::WriteAllText($preset, ($settings | ConvertTo-Json -Depth 30), $plain)
     '3. The preset "Drawing" is made'
 }

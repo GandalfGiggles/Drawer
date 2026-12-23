@@ -5,11 +5,13 @@
 //! and undo and saving have them at hand.
 
 mod build_up;
+mod fill;
 mod ink;
 mod line;
 mod own;
 mod stroke;
 mod texture;
 
+pub use fill::{clear, fill};
 pub use own::{Grain, Recipe, Shape, Tip};
 pub use stroke::{Brush, Kind, Stroke};

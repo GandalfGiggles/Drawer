@@ -2,7 +2,8 @@
 
 use std::num::NonZeroU64;
 
-use canvas::{LEVELS, Patch, TILE, View, level_place};
+use bytemuck::Zeroable;
+use canvas::{Blend, LEVELS, Patch, Placement, TILE, View, level_place};
 use wgpu::util::StagingBelt;
 
 /// The space around the drawing. Drawer blends in plain sRGB, as Photoshop does, so these are
@@ -19,14 +20,22 @@ struct Settings {
     middle: [f32; 2],
     window_middle: [f32; 2],
     size: [f32; 2],
-    picture_size: [f32; 2],
+    piece_start: [f32; 2],
     paper: [f32; 3],
     zoom: f32,
     around: [f32; 3],
     ring_line: f32,
     ring_middle: [f32; 2],
     ring_radius: f32,
-    unused: f32,
+    /// How big one pixel of the picture of the selection is. 0 is no selection.
+    selection_step: f32,
+    piece_turn: [f32; 4],
+    piece_bounds: [f32; 4],
+    piece_zoom: f32,
+    piece_opacity: f32,
+    /// 0 is no piece, then normal, multiply and screen.
+    piece_blend: u32,
+    unused: u32,
 }
 
 /// A circle as big as the brush, in pixels of the window.
@@ -38,17 +47,48 @@ pub struct Ring {
     pub line: f32,
 }
 
+/// Something that was lifted from the drawing and is moved now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lifted {
+    /// Where it was, in pixels of the drawing.
+    pub bounds: [usize; 4],
+    /// Which column and row of tiles its picture begins with.
+    pub first_tile: [usize; 2],
+    pub placement: Placement,
+    pub opacity: f32,
+    pub blend: Blend,
+}
+
 /// How the drawing is shown in one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub view: View,
     pub paper: [u8; 3],
     pub ring: Option<Ring>,
+    pub lifted: Option<Lifted>,
+}
+
+/// Width, height, how often it was halved, and a byte for each pixel. `Mask::picture` makes it.
+pub type SelectionPicture = (u32, u32, u32, Vec<u8>);
+
+/// The pictures that a tile can belong to. The first ones are brought over first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// What was lifted.
+    Piece,
+    /// What the layers above it add, and what they take away.
+    Add,
+    Gone,
+    Drawing,
 }
 
 struct Picture {
     size: [u32; 2],
     texture: wgpu::Texture,
+    /// The piece, and what the layers above it add and take away. Tiny if there is none.
+    lifted: [wgpu::Texture; 3],
+    selection: wgpu::Texture,
+    selection_step: u32,
     inputs: wgpu::BindGroup,
 }
 
@@ -107,43 +147,106 @@ impl Sheet {
 
     /// Another drawing, which is empty at first.
     pub fn start(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        let [width, height] = size.map(|side| side.next_multiple_of(TILE as u32));
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("drawing"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: LEVELS as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        let inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sheet"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
-                entry(0, self.settings.as_entire_binding()),
-                entry(1, wgpu::BindingResource::TextureView(&view)),
-                entry(2, wgpu::BindingResource::Sampler(&self.sampler)),
-            ],
-        });
-        self.picture = Some(Picture { size, texture, inputs });
+        let texture = tiles_texture(device, "drawing", size);
+        let lifted = [(); 3].map(|()| nothing(device, wgpu::TextureFormat::Rgba8Unorm));
+        let selection = nothing(device, wgpu::TextureFormat::R8Unorm);
+        let inputs =
+            self.inputs(device, [&texture, &lifted[0], &lifted[1], &lifted[2], &selection]);
+        self.picture =
+            Some(Picture { size, texture, lifted, selection, selection_step: 0, inputs });
     }
 
-    /// Brings changed tiles over: column, row and pixels.
+    fn inputs(&self, device: &wgpu::Device, textures: [&wgpu::Texture; 5]) -> wgpu::BindGroup {
+        let views = textures.map(|texture| texture.create_view(&Default::default()));
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: self.settings.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+        ];
+        entries.extend((2..).zip(&views).map(|(binding, view)| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        }));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sheet"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        })
+    }
+
+    fn connect(&mut self, device: &wgpu::Device) {
+        let Some(picture) = &self.picture else { return };
+        let [piece, add, gone] = &picture.lifted;
+        let inputs = self.inputs(device, [&picture.texture, piece, add, gone, &picture.selection]);
+        if let Some(picture) = &mut self.picture {
+            picture.inputs = inputs;
+        }
+    }
+
+    /// Makes space for a piece of this many pixels, and for the layers above it if there are any.
+    /// `None`: nobody needs that any more.
+    pub fn lift(&mut self, device: &wgpu::Device, piece: Option<([u32; 2], bool)>) {
+        let Some(picture) = &mut self.picture else { return };
+        let empty = || nothing(device, wgpu::TextureFormat::Rgba8Unorm);
+        let size = picture.size;
+        let side = |there: bool, name| {
+            if there { tiles_texture(device, name, size) } else { empty() }
+        };
+        let above = piece.is_some_and(|(_, above)| above);
+        let lifted = piece.map_or_else(empty, |(size, _)| tiles_texture(device, "piece", size));
+        picture.lifted = [lifted, side(above, "add"), side(above, "gone")];
+        self.connect(device);
+    }
+
+    pub fn select(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        selection: Option<SelectionPicture>,
+    ) {
+        let Some(picture) = &mut self.picture else { return };
+        let format = wgpu::TextureFormat::R8Unorm;
+        if let Some((width, height, halved, bytes)) = selection {
+            let texture = texture(device, "selection", [width, height], 1, format);
+            let size = texture.size();
+            let rows = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: None,
+            };
+            queue.write_texture(texture.as_image_copy(), &bytes, rows, size);
+            (picture.selection, picture.selection_step) = (texture, 1 << halved);
+        } else {
+            (picture.selection, picture.selection_step) = (nothing(device, format), 0);
+        }
+        self.connect(device);
+    }
+
+    /// Brings changed tiles over: to which picture, column, row and pixels.
     pub fn update(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        patches: impl IntoIterator<Item = ([u32; 2], Patch)>,
+        patches: impl IntoIterator<Item = (Part, [u32; 2], Patch)>,
     ) {
         let Some(picture) = &self.picture else { return };
         const SIZE: u64 = Patch::LENGTH as u64 * 4;
         const {
             assert!(SIZE <= PIECE && SIZE != 0);
         }
-        for ([column, row], patch) in patches {
+        for (part, [column, row], patch) in patches {
+            let texture = match part {
+                Part::Drawing => &picture.texture,
+                Part::Piece => &picture.lifted[0],
+                Part::Add => &picture.lifted[1],
+                Part::Gone => &picture.lifted[2],
+            };
+            let [wide, high] = [texture.width(), texture.height()].map(|side| side / TILE as u32);
+            if column >= wide || row >= high {
+                // Meant for a piece that is not there any more.
+                continue;
+            }
             let size = NonZeroU64::new(SIZE).expect("checked above");
             let space = self.belt.allocate(size, NonZeroU64::new(512).expect("not 0"));
             match space.get_mapped_range_mut() {
@@ -166,7 +269,7 @@ impl Sheet {
                         },
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: &picture.texture,
+                        texture,
                         mip_level: level as u32,
                         origin: wgpu::Origin3d { x: column * side, y: row * side, z: 0 },
                         aspect: wgpu::TextureAspect::All,
@@ -189,21 +292,21 @@ impl Sheet {
         let Some(picture) = &self.picture else { return };
         let (sin, cos) = look.view.angle.sin_cos();
         let [sin, cos] = [sin / look.view.zoom, cos / look.view.zoom].map(|v| v as f32);
-        let texture = &picture.texture;
         let ring = look.ring.unwrap_or(Ring { middle: [0.0; 2], radius: 0.0, line: 0.0 });
         let settings = Settings {
             turn: [cos, -sin, sin, cos],
             middle: look.view.middle.map(|v| v as f32),
             window_middle: window.map(|side| side as f32 / 2.0),
             size: picture.size.map(|side| side as f32),
-            picture_size: [texture.width() as f32, texture.height() as f32],
             paper: look.paper.map(|v| f32::from(v) / 255.0),
             zoom: look.view.zoom as f32,
             around: AROUND,
             ring_line: ring.line,
             ring_middle: ring.middle,
             ring_radius: ring.radius,
-            unused: 0.0,
+            // It is not at its place any more while something is moved.
+            selection_step: if look.lifted.is_some() { 0.0 } else { picture.selection_step as f32 },
+            ..piece_settings(look)
         };
         queue.write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
         pass.set_pipeline(&self.pipeline);
@@ -216,4 +319,62 @@ impl Sheet {
         let [r, g, b] = AROUND.map(f64::from);
         wgpu::Color { r, g, b, a: 1.0 }
     }
+}
+
+/// Only what is about the piece.
+fn piece_settings(look: &Look) -> Settings {
+    let nothing = Settings::zeroed();
+    let Some(Lifted { bounds, first_tile, placement, opacity, blend }) = look.lifted else {
+        return nothing;
+    };
+    let placement = placement.settled(bounds);
+    if placement.scale.iter().any(|scale| scale.abs() < 1e-6) {
+        return nothing;
+    }
+    // From a place in the drawing to one in the picture of the piece.
+    let first = first_tile.map(|tile| (tile * TILE) as f64);
+    let back = |place| placement.back(bounds, place);
+    let (start, right, down) = (back([0.0; 2]), back([1.0, 0.0]), back([0.0, 1.0]));
+    let turn = [right[0] - start[0], right[1] - start[1], down[0] - start[0], down[1] - start[1]];
+    let bounds = [0, 1, 2, 3].map(|i| (bounds[i] as f64 - first[i % 2]) as f32);
+    let smaller = placement.scale[0].abs().min(placement.scale[1].abs());
+    Settings {
+        piece_turn: turn.map(|v| v as f32),
+        piece_bounds: bounds,
+        piece_start: [0, 1].map(|i| (start[i] - first[i]) as f32),
+        piece_zoom: (look.view.zoom * smaller) as f32,
+        piece_opacity: opacity,
+        piece_blend: blend as u32 + 1,
+        ..nothing
+    }
+}
+
+/// For whole tiles in all sizes.
+fn tiles_texture(device: &wgpu::Device, name: &str, size: [u32; 2]) -> wgpu::Texture {
+    let size = size.map(|side| side.next_multiple_of(TILE as u32));
+    texture(device, name, size, LEVELS as u32, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+/// One empty pixel.
+fn nothing(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
+    texture(device, "nothing", [1, 1], 1, format)
+}
+
+fn texture(
+    device: &wgpu::Device,
+    name: &str,
+    [width, height]: [u32; 2],
+    levels: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(name),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
 }

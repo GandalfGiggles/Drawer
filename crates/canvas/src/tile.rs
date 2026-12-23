@@ -62,6 +62,11 @@ impl Tile {
         &mut tile.pixels
     }
 
+    /// While a new one is made that nobody has seen. Its stamp stays.
+    pub(crate) fn pixels_mut(&mut self) -> &mut TilePixels {
+        &mut self.pixels
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pixels.iter().all(|&pixel| pixel == 0)
     }
