@@ -1,0 +1,7 @@
+[build]
+# Half of this PC's 8 cores, so it stays usable. Memory is tight too: don't raise it.
+jobs = 4
+
+[target.x86_64-pc-windows-msvc]
+# The app needs no separate Microsoft runtime to be installed.
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/render"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+# Only libraries that allow paid apps: MIT, Apache, BSD, zlib, public domain.
+[workspace.dependencies]
+render = { path = "crates/render" }
+# The fonts have open licences (OFL and Ubuntu) that allow them inside a paid app.
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+pollster = "1.0.3"
+# egui-wgpu 0.38 needs wgpu 30, so the two are updated together.
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
+winit = "0.30.13"
+
+# Line numbers in crash reports, without gigabytes of debug files.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# A canvas on unoptimised libraries would be misleadingly slow.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+strip = "symbols"
