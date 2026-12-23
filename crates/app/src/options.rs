@@ -1,46 +1,98 @@
-//! What can be said on the command line. Only for testing: the app itself has settings.
+//! What can be said on the command line: a drawing to open. The rest is only for testing.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use render::FrameRate;
 
-const DEFAULT_TEST: Duration = Duration::from_secs(5);
 const LONGEST_TEST: u64 = 60;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Options {
+    /// The drawing to open.
+    pub open: Option<PathBuf>,
     pub frame_rate: FrameRate,
     pub fullscreen: bool,
-    /// Measures for a while, writes a report to this file and closes.
+    /// Draws by itself, measures for a while, writes a report to this file and closes.
     pub speed_test: Option<(PathBuf, Duration)>,
+    /// Without a window, the picture is as big as this.
+    pub no_window: Option<[u32; 2]>,
+    /// Without a window: draws a small picture and writes what the window would show.
+    pub demo: Option<PathBuf>,
+    pub brush: Option<f32>,
+    /// Threads that paint, such as 2 to see how a weaker computer does.
+    pub threads: Option<usize>,
+    pub canvas: [u32; 2],
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            open: None,
+            frame_rate: FrameRate::MatchScreen,
+            fullscreen: false,
+            speed_test: None,
+            no_window: None,
+            demo: None,
+            brush: None,
+            threads: None,
+            canvas: [4000, 4000],
+        }
+    }
 }
 
 impl Options {
     pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut words = words.into_iter();
-        let mut frame_rate = FrameRate::MatchScreen;
-        let mut fullscreen = false;
+        let mut options = Self::default();
         let mut report = None;
-        let mut length = DEFAULT_TEST;
+        let mut length = 5;
         while let Some(word) = words.next() {
-            match word.to_str() {
-                Some("--unlimited") => frame_rate = FrameRate::Unlimited,
-                Some("--fullscreen") => fullscreen = true,
-                Some("--speed-test") => {
-                    report = Some(PathBuf::from(words.next().ok_or("--speed-test needs a file")?));
+            let name = word.to_str().unwrap_or_default();
+            let mut value = || words.next().ok_or(format!("{name} needs something after it"));
+            match name {
+                "--unlimited" => options.frame_rate = FrameRate::Unlimited,
+                "--fps" => {
+                    options.frame_rate = FrameRate::Fixed(number(name, &value()?, 10, 1000)?)
                 }
-                Some("--seconds") => {
-                    let seconds = words.next().and_then(|s| s.to_str()?.parse::<u64>().ok());
-                    let seconds = seconds.filter(|s| (1..=LONGEST_TEST).contains(s));
-                    length = Duration::from_secs(seconds.ok_or("--seconds needs 1 to 60")?);
-                }
-                _ => return Err(format!("don't know {}", word.display())),
+                "--fullscreen" => options.fullscreen = true,
+                "--speed-test" => report = Some(PathBuf::from(value()?)),
+                "--seconds" => length = number(name, &value()?, 1, LONGEST_TEST)?,
+                "--no-window" => options.no_window = Some(size(name, &value()?)?),
+                "--demo" => options.demo = Some(value()?.into()),
+                "--brush" => options.brush = Some(number(name, &value()?, 1.0, 2000.0)?),
+                "--threads" => options.threads = Some(number(name, &value()?, 1, 16)?),
+                "--canvas" => options.canvas = size(name, &value()?)?,
+                _ if name.starts_with("--") => return Err(format!("don't know {name}")),
+                _ => options.open = Some(word.into()),
             }
         }
-        Ok(Self { frame_rate, fullscreen, speed_test: report.map(|file| (file, length)) })
+        options.speed_test = report.map(|file| (file, Duration::from_secs(length)));
+        Ok(options)
     }
+}
+
+fn number<T: FromStr + PartialOrd + std::fmt::Display>(
+    name: &str,
+    word: &OsStr,
+    least: T,
+    most: T,
+) -> Result<T, String> {
+    let number = word.to_str().and_then(|word| word.parse().ok());
+    let number = number.filter(|number| (&least..=&most).contains(&number));
+    number.ok_or_else(|| format!("{name} needs a number from {least} to {most}"))
+}
+
+/// Such as 4000x3000.
+fn size(name: &str, word: &OsStr) -> Result<[u32; 2], String> {
+    let (width, height) = word
+        .to_str()
+        .and_then(|word| word.split_once('x'))
+        .ok_or(format!("{name} needs a size"))?;
+    let side = |word: &str| number(name, OsStr::new(word), 1, canvas::MAX_SIDE);
+    Ok([side(width)?, side(height)?])
 }
 
 #[cfg(test)]
@@ -52,10 +104,10 @@ mod tests {
     }
 
     #[test]
-    fn nothing_said_is_an_ordinary_start() {
-        let options = parse(&[]).unwrap();
-        assert_eq!(options.frame_rate, FrameRate::MatchScreen);
-        assert!(!options.fullscreen && options.speed_test.is_none());
+    fn a_drawing_can_be_opened() {
+        assert_eq!(parse(&[]).unwrap(), Options::default());
+        let options = parse(&["my cat.drawer"]).unwrap();
+        assert_eq!(options.open, Some(PathBuf::from("my cat.drawer")));
     }
 
     #[test]
@@ -63,11 +115,24 @@ mod tests {
         let options = parse(&["--speed-test", "a.txt", "--seconds", "3", "--unlimited"]).unwrap();
         assert_eq!(options.speed_test, Some((PathBuf::from("a.txt"), Duration::from_secs(3))));
         assert_eq!(options.frame_rate, FrameRate::Unlimited);
+        let options =
+            parse(&["--no-window", "3840x2160", "--brush", "50", "--fps", "144"]).unwrap();
+        assert_eq!((options.no_window, options.brush), (Some([3840, 2160]), Some(50.0)));
+        assert_eq!(options.frame_rate, FrameRate::Fixed(144));
     }
 
     #[test]
     fn mistakes_are_refused() {
-        for words in [&["--speed-test"][..], &["--seconds", "0"], &["--seconds", "x"], &["--no"]] {
+        for words in [
+            &["--speed-test"][..],
+            &["--seconds", "0"],
+            &["--seconds", "x"],
+            &["--no"],
+            &["--brush", "NaN"],
+            &["--threads", "0"],
+            &["--canvas", "100"],
+            &["--canvas", "0x5"],
+        ] {
             assert!(parse(words).is_err(), "{words:?}");
         }
     }

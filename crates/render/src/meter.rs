@@ -14,15 +14,27 @@ pub struct FrameStats {
     pub fps: f64,
     /// The longest time between two frames.
     pub slowest_ms: f64,
-    /// How long Drawer itself was busy with a frame, on average. Waiting for the screen is not
-    /// in it.
+    /// How long it took to make a frame, on average. Waiting for the screen is not in it.
     pub work_ms: f64,
+    /// How long the brush was busy for a frame, on average. That happens at the same time.
+    pub brush_ms: f64,
+    /// From the hand to the finished picture, on average. The screen itself comes on top.
+    pub lag_ms: Option<f64>,
+}
+
+/// What one frame took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Effort {
+    pub work: Duration,
+    pub brush: Duration,
+    /// Only if there is something new from the hand in the frame.
+    pub lag: Option<Duration>,
 }
 
 struct Tick {
     at: Instant,
     gap: Duration,
-    work: Duration,
+    effort: Effort,
 }
 
 #[derive(Default)]
@@ -34,9 +46,9 @@ pub struct FrameMeter {
 
 impl FrameMeter {
     /// A frame went to the screen. Returns the time since the one before, if there was one.
-    pub fn frame(&mut self, now: Instant, work: Duration) -> Option<Duration> {
+    pub fn frame(&mut self, now: Instant, effort: Effort) -> Option<Duration> {
         let gap = now.duration_since(self.last.replace(now)?);
-        self.ticks.push_back(Tick { at: now, gap, work });
+        self.ticks.push_back(Tick { at: now, gap, effort });
         while self.ticks.front().is_some_and(|t| now.duration_since(t.at) >= LOOK_BACK) {
             self.ticks.pop_front();
         }
@@ -58,7 +70,10 @@ impl FrameMeter {
 
     fn measure(&self) -> Option<FrameStats> {
         let gaps: Duration = self.ticks.iter().map(|t| t.gap).sum();
-        let work: Duration = self.ticks.iter().map(|t| t.work).sum();
+        let work: Duration = self.ticks.iter().map(|t| t.effort.work).sum();
+        let brush: Duration = self.ticks.iter().map(|t| t.effort.brush).sum();
+        let lags = self.ticks.iter().filter_map(|t| t.effort.lag);
+        let lag = lags.clone().sum::<Duration>().checked_div(lags.count() as u32);
         let slowest = self.ticks.iter().map(|t| t.gap).max()?;
         if gaps.is_zero() {
             return None;
@@ -68,6 +83,8 @@ impl FrameMeter {
             fps: count / gaps.as_secs_f64(),
             slowest_ms: to_ms(slowest),
             work_ms: to_ms(work) / count,
+            brush_ms: to_ms(brush) / count,
+            lag_ms: lag.map(to_ms),
         })
     }
 }
@@ -106,9 +123,9 @@ fn to_ms(time: Duration) -> f64 {
 mod tests {
     use super::*;
 
-    const WORK: Duration = Duration::from_millis(2);
+    const WORK: Effort = Effort { work: ms(2), brush: ms(1), lag: Some(ms(9)) };
 
-    fn ms(value: u64) -> Duration {
+    const fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
     }
 
@@ -126,7 +143,8 @@ mod tests {
         let stats = meter.stats().unwrap();
         assert!(close(stats.fps, 200.0), "{stats:?}");
         assert!(close(stats.slowest_ms, 5.0), "{stats:?}");
-        assert!(close(stats.work_ms, 2.0), "{stats:?}");
+        assert!(close(stats.work_ms, 2.0) && close(stats.brush_ms, 1.0), "{stats:?}");
+        assert!(close(stats.lag_ms.unwrap(), 9.0), "{stats:?}");
     }
 
     #[test]

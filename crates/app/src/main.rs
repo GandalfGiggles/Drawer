@@ -1,28 +1,55 @@
 // No black console window behind the finished app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crew;
+mod demo;
+mod display;
+mod files;
+mod headless;
+mod keys;
+mod motion;
 mod options;
+mod painter;
+mod panel_thread;
 mod panels;
+mod platform;
+mod robot;
+mod shared;
 mod speed_test;
+mod studio;
 mod window;
 
 use std::process::ExitCode;
 
-use winit::event_loop::EventLoop;
+use options::Options;
 
 fn main() -> ExitCode {
-    match run() {
+    let options = match Options::parse(std::env::args_os().skip(1)) {
+        Ok(options) => options,
+        Err(problem) => return failed(&problem),
+    };
+    let quiet = options.speed_test.is_some() || options.no_window.is_some();
+    let result = if options.no_window.is_some() || options.demo.is_some() {
+        headless::run(&options)
+    } else {
+        window::run(options)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
-            eprintln!("Drawer: {problem}");
-            ExitCode::FAILURE
+            if !quiet {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Drawer")
+                    .set_description(format!("Drawer has to stop. {problem}"))
+                    .show();
+            }
+            failed(&problem.to_string())
         }
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let options = options::Options::parse(std::env::args_os().skip(1))?;
-    let mut drawer = window::Drawer::new(options);
-    EventLoop::new()?.run_app(&mut drawer)?;
-    drawer.result()
+fn failed(problem: &str) -> ExitCode {
+    eprintln!("Drawer: {problem}");
+    ExitCode::FAILURE
 }

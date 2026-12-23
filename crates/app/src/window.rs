@@ -1,105 +1,122 @@
-//! The window: gets events, decides when to draw, and draws.
+//! The window. Its thread only passes on what the user does, so it is never late.
 
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use render::{FrameMeter, Screen};
+use project::EXTENSION;
+use render::Screen;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Fullscreen, Theme, Window, WindowId};
 
+use crate::crew::Crew;
+use crate::keys;
 use crate::options::Options;
-use crate::panels::{self, Choices, Facts};
-use crate::speed_test::SpeedTest;
+use crate::panel_thread::{self, PanelEvent};
+use crate::platform::{self, FinePlace};
+use crate::shared::{Rung, lock};
+use crate::studio::{Action, Button, Held, Message, Tell, Wish};
 
-/// How soon to look again whether a hidden window can be seen.
-const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// The window appears with its first picture, so it doesn't flash white. If that never comes,
+/// it appears anyway.
+const APPEAR: Duration = Duration::from_millis(700);
+/// Trackpads count pixels instead of steps.
+const PIXELS_PER_STEP: f64 = 50.0;
 
 type Problem = Box<dyn Error>;
 
-pub struct Drawer {
+pub fn run(options: Options) -> Result<(), Problem> {
+    let (event_loop, fine) = platform::event_loop()?;
+    let proxy = event_loop.create_proxy();
+    let mut drawer = Drawer { options, proxy, fine, open: None, result: Ok(()) };
+    event_loop.run_app(&mut drawer)?;
+    if let Some(open) = drawer.open {
+        open.crew.stop();
+    }
+    drawer.result
+}
+
+struct Drawer {
     options: Options,
+    proxy: EventLoopProxy<Message>,
+    fine: FinePlace,
     open: Option<Open>,
-    problem: Option<Problem>,
-}
-
-impl Drawer {
-    pub fn new(options: Options) -> Self {
-        Self { options, open: None, problem: None }
-    }
-
-    /// How it went, after the window is closed.
-    pub fn result(self) -> Result<(), Problem> {
-        self.problem.map_or(Ok(()), Err)
-    }
-
-    fn check(&mut self, event_loop: &ActiveEventLoop, result: Result<bool, Problem>) {
-        match result {
-            Ok(false) => {}
-            Ok(true) => event_loop.exit(),
-            Err(problem) => {
-                self.problem = Some(problem);
-                event_loop.exit();
-            }
-        }
-    }
-}
-
-impl ApplicationHandler for Drawer {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.open.is_none() {
-            let result = Open::new(event_loop, &self.options).map(|open| {
-                self.open = Some(open);
-                false
-            });
-            self.check(event_loop, result);
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(open) = &mut self.open else { return };
-        let result = match event {
-            WindowEvent::CloseRequested => Ok(true),
-            WindowEvent::RedrawRequested => open.draw(),
-            event => {
-                open.on_event(&event);
-                Ok(false)
-            }
-        };
-        self.check(event_loop, result);
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(open) = &mut self.open else { return };
-        event_loop.set_control_flow(match open.next_draw {
-            Some(at) if at > Instant::now() => ControlFlow::WaitUntil(at),
-            Some(_) => {
-                open.next_draw = None;
-                open.window.request_redraw();
-                ControlFlow::Wait
-            }
-            None => ControlFlow::Wait,
-        });
-    }
+    result: Result<(), Problem>,
 }
 
 /// Everything that exists while the window is open.
 struct Open {
     window: Arc<Window>,
-    screen: Screen,
+    crew: Crew,
     input: egui_winit::State,
-    choices: Choices,
-    meter: FrameMeter,
-    screen_hz: Option<f64>,
-    next_draw: Option<Instant>,
-    speed_test: Option<SpeedTest>,
+    fine: FinePlace,
+    proxy: EventLoopProxy<Message>,
+    modifiers: ModifiersState,
+    held: Held,
+    title: String,
+    /// The window is still invisible, and appears then.
+    appear: Option<Instant>,
+    /// A window of the system asks for a file.
+    asking: bool,
+    /// Real mice and keys don't count during a speed test.
+    testing: bool,
+    closing: bool,
+}
+
+impl ApplicationHandler<Message> for Drawer {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.open.is_some() {
+            return;
+        }
+        match Open::new(event_loop, &self.options, &self.proxy, &self.fine) {
+            Ok(open) => self.open = Some(open),
+            Err(problem) => {
+                self.result = Err(problem);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let at = Instant::now();
+        let Some(open) = &mut self.open else { return };
+        open.on_event(&event, at);
+        open.after(event_loop);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, message: Message) {
+        let Some(open) = &mut self.open else { return };
+        if let Message::Stop(result) = message {
+            self.result = result.map_err(Into::into);
+            event_loop.exit();
+            return;
+        }
+        open.on_message(message);
+        open.after(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(open) = &mut self.open else { return };
+        if open.appear.is_some_and(|at| at <= Instant::now()) {
+            open.appear();
+        }
+        event_loop.set_control_flow(open.appear.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
 }
 
 impl Open {
-    fn new(event_loop: &ActiveEventLoop, options: &Options) -> Result<Self, Problem> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        options: &Options,
+        proxy: &EventLoopProxy<Message>,
+        fine: &FinePlace,
+    ) -> Result<Self, Problem> {
+        let testing = options.speed_test.is_some();
         let window = Window::default_attributes()
             .with_title("Drawer")
             .with_theme(Some(Theme::Dark))
@@ -107,111 +124,241 @@ impl Open {
             .with_min_inner_size(LogicalSize::new(640.0, 400.0))
             .with_fullscreen(options.fullscreen.then_some(Fullscreen::Borderless(None)))
             // A test must not take the keyboard away from what the user is doing.
-            .with_active(options.speed_test.is_none())
-            // Until the first picture is ready, so it doesn't flash white.
+            .with_active(!testing)
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(window)?);
-        let mut screen = Screen::new(Arc::clone(&window), &event_loop.owned_display_handle())?;
-        screen.set_frame_rate(options.frame_rate);
+        let screen = Screen::new(Arc::clone(&window), &event_loop.owned_display_handle())?;
 
-        let context = egui::Context::default();
-        context.set_theme(egui::Theme::Dark);
-        let input = egui_winit::State::new(
-            context,
+        let context = panel_thread::context();
+        let mut input = egui_winit::State::new(
+            context.clone(),
             egui::ViewportId::ROOT,
             &window,
             Some(window.scale_factor() as f32),
             Some(Theme::Dark),
-            Some(screen.max_texture_side()),
+            Some(screen.max_side() as usize),
         );
+        let first = input.take_egui_input(&window);
+        let teller = proxy.clone();
+        // An error means that the window is gone. Then nobody needs news any more.
+        let tell: Tell = Arc::new(move |message| drop(teller.send_event(message)));
+        let crew = Crew::start(screen, options, &tell, context, first, true);
         let mut open = Self {
-            screen_hz: screen_hz(&window),
             window,
-            screen,
+            crew,
             input,
-            choices: Choices { frame_rate: options.frame_rate, keep_drawing: true },
-            meter: FrameMeter::default(),
-            next_draw: None,
-            speed_test: options.speed_test.clone().map(|(file, time)| SpeedTest::new(file, time)),
+            fine: fine.clone(),
+            proxy: proxy.clone(),
+            modifiers: ModifiersState::empty(),
+            held: Held::default(),
+            title: String::new(),
+            appear: Some(Instant::now() + APPEAR),
+            asking: false,
+            testing,
+            closing: false,
         };
-        open.draw()?;
-        open.window.set_visible(true);
-        open.next_draw = Some(Instant::now());
+        open.on_screen();
         Ok(open)
     }
 
-    fn on_event(&mut self, event: &WindowEvent) {
+    fn appear(&mut self) {
+        if self.appear.take().is_some() {
+            self.window.set_visible(true);
+        }
+    }
+
+    /// The window could be on another screen now.
+    fn on_screen(&mut self) {
+        let hz = self.window.current_monitor().and_then(|screen| screen.refresh_rate_millihertz());
+        let hz = hz.map(|millihertz| f64::from(millihertz) / 1000.0);
+        let mut show = lock(&self.crew.shared().show);
+        if show.screen_hz != hz {
+            show.screen_hz = hz;
+            drop(show);
+            self.crew.shared().refresh_panels();
+        }
+    }
+
+    fn on_event(&mut self, event: &WindowEvent, at: Instant) {
         match event {
-            WindowEvent::Resized(size) => self.screen.resize(size.width, size.height),
-            WindowEvent::Moved(_) => self.screen_hz = screen_hz(&self.window),
+            WindowEvent::CloseRequested => return self.crew.studio.close(),
+            WindowEvent::Resized(size) => {
+                let mut show = lock(&self.crew.shared().show);
+                show.window = [size.width, size.height];
+                if size.width > 0 && size.height > 0 {
+                    show.refit();
+                }
+                drop(show);
+                self.crew.shared().bell.ring(Rung::Once);
+            }
+            WindowEvent::Moved(_) => self.on_screen(),
+            WindowEvent::Occluded(false) | WindowEvent::RedrawRequested => {
+                self.crew.shared().bell.ring(Rung::Once);
+            }
+            _ if self.testing => return,
+            WindowEvent::CursorMoved { position, .. } => {
+                let place = self.fine.refine(&self.window, [position.x, position.y]);
+                self.crew.studio.pointer(Some(place), at);
+                if self.crew.studio.is_busy() {
+                    // The panels have nothing to do with it.
+                    return;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.crew.studio.pointer(None, at),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Middle => Button::Middle,
+                    _ => return,
+                };
+                match state {
+                    ElementState::Pressed => {
+                        self.crew.studio.button_down(button, at);
+                    }
+                    ElementState::Released => self.crew.studio.button_up(button, at),
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let [x, y] = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => [*x, *y].map(f64::from),
+                    MouseScrollDelta::PixelDelta(by) => [by.x, by.y].map(|v| v / PIXELS_PER_STEP),
+                };
+                // With Shift, some systems say that the wheel turned sideways.
+                self.crew.studio.wheel(if y == 0.0 { x } else { y }, at);
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                self.held.shift = self.modifiers.shift_key();
+                self.crew.studio.held = self.held;
+            }
+            WindowEvent::Focused(false) => {
+                // Whatever is let go now, nobody will tell.
+                self.held = Held::default();
+                self.crew.studio.held = self.held;
+                self.crew.studio.let_go(at);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let for_drawing = self.on_key(event);
+                if for_drawing {
+                    return;
+                }
+            }
             _ => {}
         }
-        let shown_again = matches!(event, WindowEvent::Resized(_) | WindowEvent::Occluded(false));
-        if self.input.on_window_event(&self.window, event).repaint || shown_again {
-            self.next_draw = Some(Instant::now());
+        if self.input.on_window_event(&self.window, event).repaint {
+            let input = self.input.take_egui_input(&self.window);
+            self.crew.shared().to_panels(PanelEvent::Input(Box::new(input)));
         }
     }
 
-    /// Draws one frame. Returns whether Drawer should close.
-    fn draw(&mut self) -> Result<bool, Problem> {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            self.meter.pause(); // Minimised. The next size wakes it up.
-            return Ok(false);
-        }
-        let Some(frame) = self.screen.begin() else {
-            self.meter.pause();
-            self.next_draw = Some(Instant::now() + LOOK_AGAIN);
-            return Ok(false);
+    /// Returns whether the key was for the drawing.
+    fn on_key(&mut self, event: &KeyEvent) -> bool {
+        let key = event.key_without_modifiers();
+        let down = event.state == ElementState::Pressed;
+        let (typing, covered) = {
+            let show = lock(&self.crew.shared().show);
+            (show.typing, show.covered)
         };
-
-        // From here on it is work. Before, it was waiting for the screen.
-        let begun = Instant::now();
-        let facts = Facts {
-            stats: self.meter.stats(),
-            screen_hz: self.screen_hz,
-            graphics: self.screen.describe(),
-        };
-        let input = self.input.take_egui_input(&self.window);
-        let context = self.input.egui_ctx().clone();
-        let output = context.run_ui(input, |ui| panels::show(ui, &mut self.choices, &facts));
-        self.input.handle_platform_output(&self.window, output.platform_output);
-        let shapes = context.tessellate(output.shapes, output.pixels_per_point);
-        self.screen.finish(frame, &shapes, &output.textures_delta, output.pixels_per_point);
-        self.screen.set_frame_rate(self.choices.frame_rate);
-        let now = Instant::now();
-        let work = now - begun;
-
-        if self.choices.keep_drawing {
-            let gap = self.meter.frame(now, work);
-            self.next_draw = Some(now);
-            let over = self.speed_test.as_mut().is_some_and(|test| test.frame(now, gap, work));
-            if let Some(test) = self.speed_test.as_ref().filter(|_| over) {
-                test.write(&self.about())?;
-                return Ok(true);
+        let command = keys::command(self.modifiers);
+        let mut used = false;
+        // Letting go always counts.
+        if !down || !(typing || covered || command) {
+            if key == Key::Named(NamedKey::Space) {
+                (self.held.space, used) = (down, down);
+            } else if matches!(&key, Key::Character(letter) if letter.eq_ignore_ascii_case("r")) {
+                (self.held.turn, used) = (down, down);
             }
-        } else {
-            self.meter.pause();
-            let wanted = output.viewport_output.get(&egui::ViewportId::ROOT);
-            // The numbers of the meter were still there in this frame.
-            let wait = if facts.stats.is_some() {
-                Some(Duration::ZERO)
-            } else {
-                wanted.map(|view| view.repaint_delay)
-            };
-            self.next_draw = wait.and_then(|wait| now.checked_add(wait));
+            self.crew.studio.held = self.held;
         }
-        Ok(false)
+        let code = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let action = keys::action(&key, code, self.modifiers).filter(|_| down);
+        if let Some(action) = action {
+            use Action::{Bigger, Redo, Smaller, Undo, ZoomIn, ZoomOut};
+            let repeats = matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut);
+            let for_field = typing && (!command || matches!(action, Undo | Redo));
+            if !for_field {
+                if repeats || !event.repeat {
+                    self.crew.studio.act(action);
+                }
+                used = true;
+            }
+        }
+        used
     }
 
-    fn about(&self) -> String {
-        let [width, height] = self.screen.size();
-        let hz = self.screen_hz.map_or("unknown".to_owned(), |hz| format!("{hz:.1} Hz"));
-        format!("graphics: {}\nwindow: {width}x{height}\nscreen: {hz}", self.screen.describe())
+    fn on_message(&mut self, message: Message) {
+        match message {
+            Message::FirstPicture => self.appear(),
+            Message::Panels { output, actions } => {
+                self.input.handle_platform_output(&self.window, *output);
+                for action in actions {
+                    self.crew.studio.act(action);
+                }
+            }
+            message => {
+                if matches!(message, Message::SaveTo(_) | Message::OpenFrom(_)) {
+                    self.asking = false;
+                }
+                self.crew.studio.hear(message);
+            }
+        }
     }
-}
 
-fn screen_hz(window: &Window) -> Option<f64> {
-    let millihertz = window.current_monitor()?.refresh_rate_millihertz()?;
-    Some(f64::from(millihertz) / 1000.0)
+    /// After anything happened.
+    fn after(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(wish) = self.crew.studio.wish() {
+            match wish {
+                Wish::Close => self.closing = true,
+                Wish::AskWhereToSave { name } => self.ask_where_to_save(name),
+                Wish::AskWhatToOpen => self.ask_what_to_open(),
+            }
+        }
+        if self.closing {
+            self.window.set_visible(false);
+            event_loop.exit();
+        }
+        let title = self.crew.studio.title();
+        if title != self.title {
+            self.window.set_title(&title);
+            self.title = title;
+        }
+    }
+
+    fn dialog(&self) -> rfd::AsyncFileDialog {
+        rfd::AsyncFileDialog::new()
+            .add_filter("Drawer drawing", &[EXTENSION])
+            .set_parent(&*self.window)
+    }
+
+    fn ask_where_to_save(&mut self, name: String) {
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        let answer = self.dialog().set_file_name(format!("{name}.{EXTENSION}")).save_file();
+        self.wait_for(answer, Message::SaveTo);
+    }
+
+    fn ask_what_to_open(&mut self) {
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        let answer = self.dialog().pick_file();
+        self.wait_for(answer, Message::OpenFrom);
+    }
+
+    /// Asks on another thread, so that this one goes on.
+    fn wait_for(
+        &self,
+        answer: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+        message: fn(Option<std::path::PathBuf>) -> Message,
+    ) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let file = pollster::block_on(answer);
+            let _ = proxy.send_event(message(file.map(|file| file.path().to_owned())));
+        });
+    }
 }

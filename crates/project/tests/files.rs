@@ -1,0 +1,400 @@
+//! Everything that is saved has to come back exactly, whatever happens in between.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use canvas::{Document, TILE, Tile, TilePixels, View};
+use project::{Desk, OpenError, Saved, open, save};
+
+const DESK: Desk = Desk {
+    view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5 }),
+    brush_size: 17.3,
+    brush_color: [250, 128, 3],
+};
+const OTHER_DESK: Desk = Desk { view: None, brush_size: 5.0, brush_color: [0, 0, 0] };
+
+/// A folder for one test, gone afterwards.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("drawer-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let files = std::fs::read_dir(&self.0).unwrap();
+        let mut names: Vec<_> =
+            files.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Pixels with every kind of value, different for each seed.
+fn noise(seed: u32, calm: u32) -> TilePixels {
+    let mut value = seed.wrapping_mul(747_796_405) | 1;
+    let mut pixels = [0; TILE * TILE];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        if (i as u32).is_multiple_of(calm) {
+            value ^= value << 13;
+            value ^= value >> 17;
+            value ^= value << 5;
+        }
+        *pixel = value;
+    }
+    pixels
+}
+
+fn put(document: &mut Document, layer: usize, index: usize, pixels: &TilePixels) {
+    document.layers[layer].tiles.set(index, Some(Tile::from_pixels(pixels)));
+}
+
+fn drawing() -> Document {
+    let mut document = Document::new(1000, 700).unwrap();
+    document.paper = [240, 230, 220];
+    document.add_layer(7, "Zweite Ebene \u{1f58c} 'quoted'".to_owned());
+    document.add_layer(3, String::new());
+    document.active = 1;
+    for index in 0..30 {
+        put(&mut document, 0, index, &noise(index as u32, 1 + index as u32 * 9));
+    }
+    put(&mut document, 1, 47, &noise(99, 5));
+    document
+}
+
+fn same(a: &Document, b: &Document) {
+    let about = |d: &Document| (d.width(), d.height(), d.paper, d.active, d.layers.len());
+    assert_eq!(about(a), about(b));
+    for (a, b) in a.layers.iter().zip(&b.layers) {
+        assert_eq!((a.id, &a.name), (b.id, &b.name));
+        for index in 0..a.tiles.len() {
+            let pixels = |l: &canvas::Layer| l.tiles.get(index).map(|tile| *tile.pixels());
+            let nothing = [0; TILE * TILE];
+            assert!(
+                pixels(a).unwrap_or(nothing) == pixels(b).unwrap_or(nothing),
+                "layer {}, tile {index}",
+                a.id
+            );
+        }
+    }
+}
+
+fn check(document: &Document, desk: &Desk, path: &Path) -> Saved {
+    let opened = open(path, OTHER_DESK).unwrap();
+    same(document, &opened.document);
+    assert_eq!(&opened.desk, desk);
+    opened.saved
+}
+
+#[test]
+fn everything_comes_back() {
+    let folder = Folder::new("everything");
+    let path = folder.0.join("a drawing \u{e9}\u{1f58c}.drawer");
+    let document = drawing();
+    save(&document, &DESK, &path, None).unwrap();
+    check(&document, &DESK, &path);
+    assert_eq!(folder.files().len(), 1, "{:?}", folder.files());
+}
+
+#[test]
+fn later_saves_write_only_what_changed() {
+    let folder = Folder::new("later");
+    let path = folder.0.join("a.drawer");
+    let mut document = drawing();
+    let mut saved = save(&document, &DESK, &path, None).unwrap();
+
+    put(&mut document, 0, 3, &noise(1000, 3)); // Changed.
+    put(&mut document, 2, 5, &noise(1001, 3)); // New.
+    document.layers[0].tiles.set(4, None); // Gone.
+    put(&mut document, 0, 6, &[0; TILE * TILE]); // Empty, which is as good as gone.
+    let layer = document.layers.remove(1); // Another order.
+    document.layers.insert(0, layer);
+    document.layers[1].name = "New name".to_owned();
+    saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    check(&document, &DESK, &path);
+
+    // The same goes for a drawing that was opened, not made.
+    let mut opened = open(&path, OTHER_DESK).unwrap();
+    put(&mut opened.document, 1, 9, &noise(1002, 3));
+    let layer = opened.document.layers.remove(2);
+    assert_eq!(layer.id, 3);
+    save(&opened.document, &OTHER_DESK, &path, Some(&opened.saved)).unwrap();
+    // An old view stays if there is no new one.
+    let desk = Desk { view: DESK.view, ..OTHER_DESK };
+    check(&opened.document, &desk, &path);
+
+    // Now the file is not the one from the last save any more, so everything is written.
+    save(&document, &DESK, &path, Some(&saved)).unwrap();
+    check(&document, &DESK, &path);
+    assert_eq!(folder.files(), ["a.drawer"]);
+}
+
+#[test]
+fn a_file_can_disappear_or_be_replaced() {
+    let folder = Folder::new("replaced");
+    let path = folder.0.join("a.drawer");
+    let document = drawing();
+    let saved = save(&document, &DESK, &path, None).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    check(&document, &DESK, &path);
+    std::fs::write(&path, "something else").unwrap();
+    save(&document, &DESK, &path, Some(&saved)).unwrap();
+    check(&document, &DESK, &path);
+    // Under another name everything is written too.
+    let other = folder.0.join("b.drawer");
+    save(&document, &DESK, &other, Some(&saved)).unwrap();
+    check(&document, &DESK, &other);
+}
+
+#[test]
+fn unused_space_does_not_pile_up() {
+    let folder = Folder::new("space");
+    let path = folder.0.join("a.drawer");
+    let mut document = Document::new(2000, 2000).unwrap();
+    for index in 0..200 {
+        put(&mut document, 0, index, &noise(index as u32, 1));
+    }
+    let mut saved = save(&document, &DESK, &path, None).unwrap();
+    let full = std::fs::metadata(&path).unwrap().len();
+    for index in 5..200 {
+        document.layers[0].tiles.set(index, None);
+    }
+    for _ in 0..2 {
+        saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    }
+    assert!(std::fs::metadata(&path).unwrap().len() < full / 10);
+    check(&document, &DESK, &path);
+}
+
+#[test]
+fn a_save_that_fails_leaves_the_old_file() {
+    let folder = Folder::new("fails");
+    let nowhere = folder.0.join("no such folder").join("a.drawer");
+    assert!(save(&drawing(), &DESK, &nowhere, None).is_err());
+
+    let path = folder.0.join("a.drawer");
+    let mut document = drawing();
+    let saved = save(&document, &DESK, &path, None).unwrap();
+    let old = document.clone();
+    put(&mut document, 0, 0, &noise(5555, 1));
+    // Another program has the file in its hands.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let problem = save(&document, &DESK, &path, Some(&saved)).err();
+    drop(other);
+    if let Some(problem) = problem {
+        println!("{problem}");
+        check(&old, &DESK, &path);
+    } else {
+        check(&document, &DESK, &path);
+    }
+    assert_eq!(folder.files(), ["a.drawer"]);
+}
+
+#[test]
+fn wrong_files_are_refused_politely() {
+    let folder = Folder::new("wrong");
+    let path = folder.0.join("a.drawer");
+    let result = |path: &Path| open(path, OTHER_DESK).map(|_| ()).unwrap_err();
+    assert!(matches!(result(&path), OpenError::NotFound));
+    std::fs::write(&path, vec![b'x'; 5000]).unwrap();
+    assert!(matches!(result(&path), OpenError::NotADrawing));
+    std::fs::write(&path, b"").unwrap();
+    assert!(matches!(result(&path), OpenError::NotADrawing));
+
+    let change = |sql: &str| {
+        let _ = std::fs::remove_file(&path);
+        save(&drawing(), &DESK, &path, None).unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        result(&path)
+    };
+    assert!(matches!(change("PRAGMA user_version = 2"), OpenError::Newer));
+    for sql in [
+        "UPDATE info SET value = 999999 WHERE name = 'width'",
+        "UPDATE info SET value = -5 WHERE name = 'height'",
+        "UPDATE info SET value = 'x' WHERE name = 'height'",
+        "DELETE FROM info WHERE name = 'width'",
+        "DELETE FROM layers",
+        "UPDATE layers SET id = -1 WHERE id = 7",
+        "DELETE FROM layers WHERE id = 1",
+        "UPDATE tiles SET row = 5000 WHERE row = 0 AND col = 0",
+        "UPDATE tiles SET col = -1 WHERE row = 0 AND col = 0",
+        "UPDATE tiles SET pixels = x'00ff00ff' WHERE row = 0 AND col = 0",
+        "UPDATE tiles SET pixels = substr(pixels, 100) WHERE row = 1 AND col = 0",
+    ] {
+        let problem = change(sql);
+        assert!(matches!(problem, OpenError::Damaged(_)), "{sql}: {problem:?}");
+    }
+}
+
+/// Damages a file in many places. It may be refused or open differently, but never crash.
+#[test]
+fn damaged_bytes_never_crash() {
+    let folder = Folder::new("damaged");
+    let path = folder.0.join("a.drawer");
+    save(&drawing(), &DESK, &path, None).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let mut refused = 0;
+    for i in 0..60usize {
+        let mut bad = good.clone();
+        let start = i * 7919 * 31 % (good.len() - 64);
+        // Every third time at the beginning, where the important parts are.
+        let start = if i % 3 == 0 { start % 8000 } else { start };
+        for (j, byte) in bad[start..start + 64].iter_mut().enumerate() {
+            *byte = byte.wrapping_add((i * 37 + j * 11) as u8 | 1);
+        }
+        if i % 5 == 4 {
+            bad.truncate(start);
+        }
+        std::fs::write(&path, bad).unwrap();
+        refused += u32::from(open(&path, OTHER_DESK).is_err());
+    }
+    println!("{refused} of 60 refused");
+    assert!(refused > 20);
+}
+
+/// Saves over and over until it is killed. Only runs when the next test starts it.
+#[test]
+fn saving_forever() {
+    let Some(path) = std::env::var_os("DRAWER_TEST_SAVE_FOREVER").map(PathBuf::from) else {
+        return;
+    };
+    let opened = open(&path, OTHER_DESK).unwrap();
+    let (mut document, mut saved) = (opened.document, opened.saved);
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(20) {
+        let value = document.layers[0].tiles.pixel(0, 0) + 1;
+        for index in 0..document.layers[0].tiles.len() {
+            // Every tile starts with the same number, the rest makes them big.
+            let mut pixels = noise(value + index as u32, 2);
+            pixels[0] = value;
+            put(&mut document, 0, index, &pixels);
+        }
+        // Both ways of saving have to survive it.
+        let last = (value % 3 != 0).then_some(&saved);
+        saved = save(&document, &DESK, &path, last).unwrap();
+    }
+}
+
+#[test]
+fn a_save_that_is_cut_off_loses_nothing() {
+    let folder = Folder::new("cut-off");
+    let path = folder.0.join("a.drawer");
+    let mut document = Document::new(1000, 700).unwrap();
+    for index in 0..48 {
+        put(&mut document, 0, index, &[0xff00_0001; TILE * TILE]);
+    }
+    save(&document, &DESK, &path, None).unwrap();
+    let mut before = 0xff00_0001;
+    let (mut left_over, mut progress) = (0, 0);
+    for i in 0..25 {
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "saving_forever"])
+            .env("DRAWER_TEST_SAVE_FOREVER", &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120 + i * 13));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        left_over += u32::from(folder.files().len() > 1);
+        let tiles = open(&path, OTHER_DESK).unwrap().document.layers[0].tiles.clone();
+        let value = tiles.pixel(0, 0);
+        for (index, tile) in tiles.filled() {
+            assert_eq!(tile.pixels()[0], value, "tile {index}: half of a save");
+        }
+        assert_eq!(tiles.filled().count(), 48);
+        assert!(value >= before, "an old save came back");
+        progress += value - before;
+        before = value;
+    }
+    println!("{progress} saves, {left_over} of 25 stops were in the middle of one");
+    assert!(progress > 0 && left_over > 0);
+}
+
+/// Files from every version have to open forever. When the format changes, add another file
+/// with `cargo test -p project -- --ignored write_a_sample` and keep the old ones.
+#[test]
+fn files_of_every_version_open() {
+    let folder = Folder::new("versions");
+    let old = include_bytes!("format-1.drawer");
+    let path = folder.0.join("a.drawer");
+    std::fs::write(&path, old).unwrap();
+    check(&drawing(), &DESK, &path);
+}
+
+#[test]
+#[ignore = "writes a new sample file"]
+fn write_a_sample() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/new-format.drawer");
+    save(&drawing(), &DESK, &path, None).unwrap();
+}
+
+/// Like paint: colors that change slowly, and a little different in every pixel.
+fn paint(seed: u32) -> TilePixels {
+    let mut pixels = noise(seed, 1);
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = ((i % TILE) as u32, (i / TILE) as u32);
+        let color = (seed * 40 + x) & 127 | (((seed * 9 + y) & 127) << 8) | ((x + y) / 4) << 16;
+        *pixel = 0xff00_0000 | (color + (*pixel & 0x0003_0303));
+    }
+    pixels
+}
+
+/// `cargo test --release -p project -- --ignored --nocapture how_long`
+#[test]
+#[ignore = "measures"]
+fn how_long_saving_takes() {
+    let folder = Folder::new("time");
+    // Ink is flat, paint is not. Then how much of each layer is covered.
+    for (name, painted, covered) in [
+        ("ink, layers half full", false, 2),
+        ("paint, layers half full", true, 2),
+        ("paint, all full", true, 1),
+    ] {
+        // The same few tiles again and again, because the whole drawing would need a gigabyte.
+        let tiles: Vec<_> = (1..=256)
+            .map(|seed| Tile::from_pixels(&if painted { paint(seed) } else { noise(seed, 90) }))
+            .collect();
+        let mut document = Document::new(4000, 4000).unwrap();
+        for layer in 1..20 {
+            document.add_layer(100 + layer, format!("Layer {layer}"));
+        }
+        for (number, layer) in document.layers.iter_mut().enumerate() {
+            for index in (0..layer.tiles.len()).filter(|index| (index + number) % covered == 0) {
+                layer.tiles.set(index, Some(tiles[(index + number * 7) % tiles.len()].clone()));
+            }
+        }
+        let path = folder.0.join(format!("{name}.drawer"));
+        let time = Instant::now();
+        let mut saved = save(&document, &DESK, &path, None).unwrap();
+        let first = time.elapsed();
+        // One long stroke changes about this many tiles.
+        let mut later = Vec::new();
+        for round in 0..5 {
+            for index in 0..60 {
+                put(&mut document, 3, index * 17, &paint(1000 + round * 100 + index as u32));
+            }
+            let time = Instant::now();
+            saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+            later.push(time.elapsed().as_millis());
+        }
+        let time = Instant::now();
+        open(&path, OTHER_DESK).unwrap();
+        let opened = time.elapsed();
+        let size = std::fs::metadata(&path).unwrap().len() / 1_000_000;
+        println!(
+            "{name}: first {first:?}, after a stroke {later:?} ms, open {opened:?}, {size} MB"
+        );
+    }
+}

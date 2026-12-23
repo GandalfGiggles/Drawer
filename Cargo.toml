@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/render"]
+members = ["crates/*", "trials/*"]
 
 [workspace.package]
 version = "0.0.1"
@@ -10,14 +10,28 @@ publish = false
 
 # Only libraries that allow paid apps: MIT, Apache, BSD, zlib, public domain.
 [workspace.dependencies]
+brush = { path = "crates/brush" }
+canvas = { path = "crates/canvas" }
+input = { path = "crates/input" }
+project = { path = "crates/project" }
 render = { path = "crates/render" }
+
+bytemuck = { version = "1.25", features = ["derive"] }
 # The fonts have open licences (OFL and Ubuntu) that allow them inside a paid app.
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+png = "0.18.1"
 pollster = "1.0.3"
+rayon = "1.12"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
+# SQLite itself is public domain. "bundled" builds it from source, the same on every computer.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "blob"] }
 # egui-wgpu 0.38 needs wgpu 30, so the two are updated together.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
+# The same version that winit uses, so nothing is built twice.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Input", "Win32_UI_WindowsAndMessaging"] }
 winit = "0.30.13"
 
 # Line numbers in crash reports, without gigabytes of debug files.

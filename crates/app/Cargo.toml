@@ -10,7 +10,18 @@ name = "Drawer"
 path = "src/main.rs"
 
 [dependencies]
+brush.workspace = true
+canvas.workspace = true
 egui.workspace = true
 egui-winit.workspace = true
+input.workspace = true
+png.workspace = true
+pollster.workspace = true
+project.workspace = true
+rayon.workspace = true
 render.workspace = true
+rfd.workspace = true
 winit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

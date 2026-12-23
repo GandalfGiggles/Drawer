@@ -1,0 +1,606 @@
+//! Drawer without a window, for tests: everything runs as always, but the pictures go nowhere.
+
+use std::error::Error;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use canvas::Document;
+use render::Screen;
+
+use crate::crew::Crew;
+use crate::demo;
+use crate::options::Options;
+use crate::panel_thread;
+use crate::shared::lock;
+use crate::studio::{Hand, Message, Tell};
+
+const PICTURE: [u32; 2] = [1920, 1200];
+const PATIENCE: Duration = Duration::from_secs(20);
+
+type Problem = Box<dyn Error>;
+
+pub fn run(options: &Options) -> Result<(), Problem> {
+    let mut drawer = Headless::start(options.no_window.unwrap_or(PICTURE), 1.0, options)?;
+    if let Some(file) = &options.demo {
+        demo::draw(&mut drawer);
+        drawer.save(&file.with_extension(project::EXTENSION))?;
+        drawer.settle()?;
+        let screen = drawer.crew.stop().ok_or("the display stopped")?;
+        let colors = screen.look().ok_or("there is no picture")?;
+        return write_png(file, screen.size(), &colors);
+    }
+    if options.speed_test.is_none() {
+        return Err("without a window there has to be something to do".into());
+    }
+    let result = drawer.wait_for(|message| matches!(message, Message::Stop(_)))?;
+    drawer.crew.stop();
+    match result {
+        Message::Stop(result) => result.map_err(Into::into),
+        _ => Ok(()),
+    }
+}
+
+pub fn write_png(file: &Path, [width, height]: [u32; 2], colors: &[u8]) -> Result<(), Problem> {
+    let file = std::io::BufWriter::new(std::fs::File::create(file)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header()?.write_image_data(colors)?;
+    Ok(())
+}
+
+pub struct Headless {
+    pub crew: Crew,
+    news: Receiver<Message>,
+    /// The time of the hand. It can go faster than the real one.
+    pub time: Instant,
+}
+
+impl Headless {
+    pub fn start(size: [u32; 2], scale: f32, options: &Options) -> Result<Self, Problem> {
+        let screen = Screen::without_window(size)?;
+        let (sender, news) = channel();
+        // Nobody listens any more when Drawer closes.
+        let tell: Tell = Arc::new(move |message| drop(sender.send(message)));
+        let points = size.map(|side| side as f32 / scale);
+        let mut first = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points.into())),
+            max_texture_side: Some(screen.max_side() as usize),
+            ..Default::default()
+        };
+        first.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+            Some(scale);
+        let context = panel_thread::context();
+        let crew = Crew::start(screen, options, &tell, context, first, false);
+        let mut drawer = Self { crew, news, time: Instant::now() };
+        // Now the panels have their places, and the drawing the rest.
+        drawer.wait_for(|message| matches!(message, Message::FirstPicture))?;
+        Ok(drawer)
+    }
+
+    /// Handles news until this one comes.
+    pub fn wait_for(&mut self, wanted: impl Fn(&Message) -> bool) -> Result<Message, Problem> {
+        loop {
+            let message = self.news.recv_timeout(PATIENCE)?;
+            if wanted(&message) {
+                return Ok(message);
+            }
+            if let Message::Stop(Err(problem)) = message {
+                return Err(problem.into());
+            }
+            self.crew.studio.hear(message);
+        }
+    }
+
+    /// The drawing after everything that was done until now, and the number of its state.
+    pub fn document(&mut self) -> Result<(Document, u64), Problem> {
+        let (sender, answer) = channel();
+        self.crew.studio.copy(move |document, state| drop(sender.send((document, state))));
+        let answer = answer.recv_timeout(PATIENCE)?;
+        while let Ok(message) = self.news.try_recv() {
+            self.crew.studio.hear(message);
+        }
+        Ok(answer)
+    }
+
+    /// Waits until everything is in the picture.
+    pub fn settle(&mut self) -> Result<(), Problem> {
+        self.document()?;
+        let begun = Instant::now();
+        loop {
+            {
+                let shared = self.crew.shared();
+                let show = lock(&shared.show);
+                let fresh = lock(&shared.fresh);
+                if fresh.patches.is_empty() && !fresh.more && !show.motion.is_moving() {
+                    return Ok(());
+                }
+            }
+            if begun.elapsed() > PATIENCE {
+                return Err("the picture never got ready".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn save(&mut self, path: &Path) -> Result<(), Problem> {
+        self.crew.studio.hear(Message::SaveTo(Some(path.to_owned())));
+        match self.wait_for(|message| matches!(message, Message::Saved { .. }))? {
+            Message::Saved { result: Err(problem), .. } => Err(problem.into()),
+            saved => {
+                self.crew.studio.hear(saved);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn hand(&mut self, hand: Hand) {
+        self.crew.studio.hear(Message::Hand(hand, self.time));
+    }
+
+    /// Draws a line through these places of the canvas. `speed` is in pixels of the canvas for a
+    /// second, at the begin and at the end.
+    pub fn line(&mut self, places: &[[f64; 2]], speed: [f64; 2]) {
+        const STEP: f64 = 0.002;
+        let Some(&first) = places.first() else { return };
+        let to_window = |drawer: &Self, place| {
+            let show = lock(&drawer.crew.shared().show);
+            show.motion.view().to_window(place, show.window())
+        };
+        let start = to_window(self, first);
+        self.hand(Hand::Move(start));
+        self.hand(Hand::Down);
+        let lengths = places.windows(2).map(|two| distance(two[0], two[1]));
+        let whole: f64 = lengths.sum();
+        let (mut done, mut passed, mut part) = (0.0, 0.0, 0);
+        while done < whole {
+            self.time += Duration::from_secs_f64(STEP);
+            done += (speed[0] + (speed[1] - speed[0]) * done / whole).max(1.0) * STEP;
+            while part + 2 < places.len()
+                && passed + distance(places[part], places[part + 1]) < done
+            {
+                passed += distance(places[part], places[part + 1]);
+                part += 1;
+            }
+            let (from, to) = (places[part], places[part + 1]);
+            let way = ((done - passed) / distance(from, to).max(1e-9)).min(1.0);
+            let place = [0, 1].map(|i| from[i] + (to[i] - from[i]) * way);
+            let place = to_window(self, place);
+            self.hand(Hand::Move(place));
+        }
+        self.hand(Hand::Up);
+        self.time += Duration::from_millis(50);
+    }
+}
+
+fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use canvas::pixel_parts;
+
+    use super::*;
+    use crate::shared::Question;
+    use crate::studio::{Action, Answer, Button, Wish};
+
+    const SIZE: [u32; 2] = [1200, 800];
+
+    fn start(canvas: [u32; 2]) -> Headless {
+        Headless::start(SIZE, 1.0, &Options { canvas, ..Default::default() }).unwrap()
+    }
+
+    /// A folder of its own for each test.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("drawer-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn same(a: &Document, b: &Document) -> bool {
+        a.paper == b.paper
+            && [a.width(), a.height()] == [b.width(), b.height()]
+            && a.layers.len() == b.layers.len()
+            && a.layers.iter().zip(&b.layers).all(|(a, b)| {
+                (a.id, &a.name) == (b.id, &b.name)
+                    && (0..a.tiles.len()).all(|i| match (a.tiles.get(i), b.tiles.get(i)) {
+                        (Some(a), Some(b)) => a.pixels()[..] == b.pixels()[..],
+                        (None, None) => true,
+                        _ => false,
+                    })
+            })
+    }
+
+    fn scribble(drawer: &mut Headless, lines: u32) {
+        for i in 0..lines {
+            let y = 200.0 + f64::from(i % 9) * 150.0;
+            let places = [[150.0, y], [900.0, y + 90.0], [1500.0, y - 60.0]];
+            drawer.line(&places, [1500.0, 9000.0]);
+        }
+    }
+
+    fn act(drawer: &mut Headless, action: Action) {
+        drawer.crew.studio.act(action);
+    }
+
+    fn question(drawer: &Headless) -> Option<Question> {
+        lock(&drawer.crew.shared().status).question.clone()
+    }
+
+    #[test]
+    fn a_saved_drawing_opens_exactly_as_it_was() {
+        let folder = Folder::new("reopen");
+        let file = folder.0.join("My first cat \u{1f408}.drawer");
+        let mut drawer = start([1700, 1600]);
+        lock(&drawer.crew.shared().settings).brush =
+            brush::Brush { size: 37.0, color: [200, 30, 90] };
+        lock(&drawer.crew.shared().settings).speed_pressure = true;
+        scribble(&mut drawer, 12);
+        act(&mut drawer, Action::ZoomIn);
+        drawer.settle().unwrap();
+        assert!(drawer.crew.studio.title().starts_with("\u{2022} New drawing"));
+
+        // The first time it asks for a name, then never again.
+        act(&mut drawer, Action::Save);
+        let name = "Drawing".to_owned();
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::AskWhereToSave { name }));
+        drawer.save(&file).unwrap();
+        assert!(!drawer.crew.studio.is_unsaved());
+        assert!(drawer.crew.studio.title().starts_with("My first cat"));
+        for y in [700.0, 800.0] {
+            drawer.line(&[[600.0, y], [1000.0, y + 50.0]], [2000.0; 2]);
+        }
+        act(&mut drawer, Action::Undo);
+        drawer.document().unwrap();
+        assert!(drawer.crew.studio.is_unsaved());
+        act(&mut drawer, Action::Save);
+        assert_eq!(drawer.crew.studio.wish(), None);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        let (before, _) = drawer.document().unwrap();
+        let view = lock(&drawer.crew.shared().show).motion.view();
+        drawer.crew.stop();
+
+        let options = Options { open: Some(file), ..Default::default() };
+        let mut again = Headless::start(SIZE, 1.0, &options).unwrap();
+        // It could have been opened before the first picture.
+        let begun = Instant::now();
+        while !again.crew.studio.title().starts_with("My first cat") {
+            assert!(begun.elapsed() < PATIENCE && question(&again).is_none());
+            again.document().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (after, _) = again.document().unwrap();
+        assert!(same(&before, &after));
+        assert!(before.layers[0].tiles.filled().count() > 50);
+        assert_eq!(lock(&again.crew.shared().show).motion.view(), view);
+        let brush = lock(&again.crew.shared().settings).brush;
+        assert_eq!((brush.size, brush.color), (37.0, [200, 30, 90]));
+        assert!(!again.crew.studio.is_unsaved());
+        again.crew.stop();
+    }
+
+    #[test]
+    fn ink_lands_under_the_pointer() {
+        let mut drawer = start([3000, 2000]);
+        lock(&drawer.crew.shared().settings).brush =
+            brush::Brush { size: 40.0, color: [0, 90, 180] };
+        let window = [410.0, 333.0];
+        drawer.hand(Hand::Move(window));
+        drawer.crew.studio.held.shift = true;
+        drawer.crew.studio.wheel(1.0, Instant::now()); // Turns.
+        drawer.crew.studio.held.shift = false;
+        drawer.crew.studio.wheel(-1.0, Instant::now()); // Zooms.
+        drawer.settle().unwrap();
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Up);
+        drawer.settle().unwrap();
+        let view = lock(&drawer.crew.shared().show).motion.view();
+        assert!(view.angle.abs() > 0.1);
+        let place = view.to_canvas(window, SIZE.map(f64::from));
+        let (document, _) = drawer.document().unwrap();
+        let pixel = |x: f64, y: f64| {
+            let tiles = &document.layers[0].tiles;
+            pixel_parts(tiles.pixel(x.round() as usize, y.round() as usize))
+        };
+        assert_eq!(pixel(place[0], place[1]), [0, 90, 180, 255]);
+        assert_eq!(pixel(place[0] + 18.0, place[1]), [0, 90, 180, 255]);
+        assert_eq!(pixel(place[0] - 23.0, place[1])[3], 0);
+
+        // And the same place of the window shows it.
+        drawer.hand(Hand::Move([1.0, 1.0]));
+        let screen = drawer.crew.stop().unwrap();
+        let colors = screen.look().unwrap();
+        let at = (333 * SIZE[0] as usize + 410) * 3;
+        assert_eq!(colors[at..at + 3], [0, 90, 180]);
+    }
+
+    #[test]
+    fn drawing_goes_on_while_it_saves() {
+        let folder = Folder::new("meanwhile");
+        let file = folder.0.join("a.drawer");
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 5);
+        let (wanted, _) = drawer.document().unwrap();
+        // More lines begin before the save is done, or even begun.
+        drawer.crew.studio.hear(Message::SaveTo(Some(file.clone())));
+        scribble(&mut drawer, 3);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        drawer.document().unwrap();
+        assert!(drawer.crew.studio.is_unsaved());
+        // Without the new lines nothing is unsaved.
+        for _ in 0..3 {
+            act(&mut drawer, Action::Undo);
+        }
+        drawer.document().unwrap();
+        assert!(!drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
+        let desk = project::Desk { view: None, brush_size: 1.0, brush_color: [0; 3] };
+        assert!(same(&wanted, &project::open(&file, desk).unwrap().document));
+    }
+
+    #[test]
+    fn nothing_is_lost_by_closing() {
+        let folder = Folder::new("closing");
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 1);
+        // Even in the middle of a stroke.
+        drawer.hand(Hand::Down);
+        drawer.crew.studio.close();
+        assert_eq!(question(&drawer), Some(Question::Unsaved));
+        drawer.hand(Hand::Up);
+        drawer.crew.studio.close();
+        assert_eq!(question(&drawer), Some(Question::Unsaved));
+        assert_eq!(drawer.crew.studio.wish(), None);
+
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        assert_eq!((question(&drawer), drawer.crew.studio.wish()), (None, None));
+
+        // Save, but then no name: it stays open.
+        drawer.crew.studio.close();
+        act(&mut drawer, Action::Answer(Answer::Save));
+        assert!(matches!(drawer.crew.studio.wish(), Some(Wish::AskWhereToSave { .. })));
+        drawer.crew.studio.hear(Message::SaveTo(None));
+        drawer.save(&folder.0.join("no.such.folder").join("a.drawer")).unwrap_err();
+        assert_eq!(drawer.crew.studio.wish(), None);
+
+        drawer.crew.studio.close();
+        act(&mut drawer, Action::Answer(Answer::Save));
+        assert!(matches!(drawer.crew.studio.wish(), Some(Wish::AskWhereToSave { .. })));
+        drawer.save(&folder.0.join("a.drawer")).unwrap();
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::Close));
+        assert!(folder.0.join("a.drawer").exists());
+        drawer.crew.stop();
+    }
+
+    /// The painter needs a moment for a stroke. Closing in that moment must not lose it.
+    #[test]
+    fn a_stroke_counts_before_it_is_painted() {
+        let mut drawer = start([1700, 1600]);
+        drawer.document().unwrap();
+        assert!(!drawer.crew.studio.is_unsaved());
+        drawer.hand(Hand::Move([600.0, 400.0]));
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Up);
+        // Without listening to the painter in between.
+        assert!(drawer.crew.studio.is_unsaved());
+        drawer.document().unwrap();
+        assert!(drawer.crew.studio.is_unsaved());
+        act(&mut drawer, Action::Undo);
+        drawer.document().unwrap();
+        assert!(!drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_failed_save_says_so_and_does_not_close() {
+        let folder = Folder::new("failing");
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 1);
+        drawer.document().unwrap();
+        drawer.crew.studio.close();
+        act(&mut drawer, Action::Answer(Answer::Save));
+        drawer.crew.studio.wish().unwrap();
+        let nowhere = folder.0.join("no such folder").join("a.drawer");
+        drawer.crew.studio.hear(Message::SaveTo(Some(nowhere)));
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        assert!(matches!(question(&drawer), Some(Question::Problem(_))));
+        assert_eq!(drawer.crew.studio.wish(), None);
+        assert!(drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_broken_file_changes_nothing() {
+        let folder = Folder::new("broken");
+        let file = folder.0.join("broken.drawer");
+        std::fs::write(&file, "This is not a drawing.").unwrap();
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 1);
+        let (before, _) = drawer.document().unwrap();
+        act(&mut drawer, Action::Open);
+        act(&mut drawer, Action::Answer(Answer::DontSave));
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::AskWhatToOpen));
+        drawer.crew.studio.hear(Message::OpenFrom(Some(file.clone())));
+        let opened = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+        drawer.crew.studio.hear(opened);
+        assert!(matches!(question(&drawer), Some(Question::Problem(_))));
+        assert!(same(&before, &drawer.document().unwrap().0));
+        assert!(drawer.crew.studio.is_unsaved());
+        assert_eq!(std::fs::read(&file).unwrap(), b"This is not a drawing.");
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn copies_leave_the_real_file_alone() {
+        let folder = Folder::new("copies");
+        let file = folder.0.join("cat.drawer");
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 2);
+        drawer.save(&file).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        scribble(&mut drawer, 1);
+        for number in [2, 3] {
+            act(&mut drawer, Action::SaveNumbered);
+            let saved = drawer.wait_for(|m| matches!(m, Message::CopySaved { .. })).unwrap();
+            let Message::CopySaved { path, result } = saved else { unreachable!() };
+            assert_eq!(result, Ok(()));
+            assert_eq!(path, folder.0.join(format!("cat {number}.drawer")));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        // The drawing itself is still not saved.
+        assert!(drawer.crew.studio.is_unsaved());
+        assert!(drawer.crew.studio.title().contains("cat -"));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_new_drawing_gets_its_size() {
+        let mut drawer = start([1700, 1600]);
+        act(&mut drawer, Action::New);
+        assert_eq!(question(&drawer), Some(Question::NewSize([1700, 1600])));
+        // Too big for any graphics chip.
+        act(&mut drawer, Action::Answer(Answer::Create([200_000, 100])));
+        assert!(matches!(question(&drawer), Some(Question::Problem(_))));
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        act(&mut drawer, Action::New);
+        act(&mut drawer, Action::Answer(Answer::Create([640, 480])));
+        let (document, state) = drawer.document().unwrap();
+        assert_eq!([document.width(), document.height(), state as u32], [640, 480, 0]);
+        assert!(!drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn clicks_beside_the_drawing_space_do_not_draw() {
+        let mut drawer = start([1700, 1600]);
+        let press = |drawer: &mut Headless, place: [f64; 2]| {
+            drawer.hand(Hand::Move(place));
+            let used = drawer.crew.studio.button_down(Button::Left, drawer.time);
+            drawer.crew.studio.button_up(Button::Left, drawer.time);
+            used
+        };
+        assert!(!press(&mut drawer, [300.0, 5.0]) && !press(&mut drawer, [300.0, 795.0]));
+        lock(&drawer.crew.shared().show).covered = true;
+        assert!(!press(&mut drawer, [600.0, 400.0]));
+        lock(&drawer.crew.shared().show).covered = false;
+        assert!(press(&mut drawer, [600.0, 400.0]));
+        assert_eq!(drawer.document().unwrap().0.layers[0].tiles.filled().count(), 1);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn moving_the_drawing_does_not_draw() {
+        let mut drawer = start([1700, 1600]);
+        let view = |drawer: &Headless| lock(&drawer.crew.shared().show).motion.view();
+        let before = view(&drawer);
+        for (space, turn, button) in [
+            (true, false, Button::Left),
+            (false, false, Button::Middle),
+            (false, true, Button::Left),
+        ] {
+            (drawer.crew.studio.held.space, drawer.crew.studio.held.turn) = (space, turn);
+            drawer.hand(Hand::Move([500.0, 300.0]));
+            assert!(drawer.crew.studio.button_down(button, drawer.time));
+            for i in 1..=20 {
+                drawer.hand(Hand::Move([500.0 + f64::from(i) * 5.0, 300.0]));
+            }
+            // Another button in between means nothing.
+            let other = if button == Button::Left { Button::Middle } else { Button::Left };
+            drawer.crew.studio.button_up(other, drawer.time);
+            assert!(drawer.crew.studio.is_busy());
+            drawer.crew.studio.button_up(button, drawer.time);
+            assert!(!drawer.crew.studio.is_busy());
+        }
+        let after = view(&drawer);
+        assert!(after.angle.abs() > 0.1 && after.zoom == before.zoom);
+        let moved = (after.middle[0] - before.middle[0]) * after.zoom;
+        assert!((moved + 200.0).abs() < 40.0, "{moved}");
+        assert_eq!(drawer.document().unwrap().1, 0);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_stroke_ends_even_if_the_pointer_is_gone() {
+        let mut drawer = start([1700, 1600]);
+        drawer.hand(Hand::Move([600.0, 400.0]));
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Move([700.0, 420.0]));
+        drawer.crew.studio.pointer(None, drawer.time);
+        drawer.hand(Hand::Up);
+        let (_, state) = drawer.document().unwrap();
+        assert!(state != 0 && !drawer.crew.studio.is_busy());
+        act(&mut drawer, Action::Undo);
+        assert_eq!(drawer.document().unwrap().1, 0);
+        drawer.crew.stop();
+    }
+
+    /// White from the paper must not shine through at the edges of a full drawing.
+    #[test]
+    fn edges_are_clean() {
+        for (steps, turn) in [(0.0, 0.0), (-2.0, 0.0), (0.0, 1.0), (-7.0, 0.5), (4.0, 0.3)] {
+            let mut drawer = start([1101, 803]);
+            lock(&drawer.crew.shared().settings).brush =
+                brush::Brush { size: 1000.0, color: [250, 200, 20] };
+            drawer.line(&[[0.0, 400.0], [1101.0, 400.0]], [20_000.0; 2]);
+            drawer.hand(Hand::Move([430.0, 330.0]));
+            drawer.crew.studio.held.shift = true;
+            drawer.crew.studio.wheel(turn, Instant::now());
+            drawer.crew.studio.held.shift = false;
+            drawer.crew.studio.wheel(steps, Instant::now());
+            drawer.settle().unwrap();
+            let [left, top, right, bottom] =
+                lock(&drawer.crew.shared().show).region.map(|side| side as usize);
+            drawer.crew.studio.pointer(None, drawer.time); // And with it the ring.
+            let colors = drawer.crew.stop().unwrap().look().unwrap();
+            let rows = colors.as_chunks::<3>().0.as_chunks::<{ SIZE[0] as usize }>().0;
+            for (y, row) in rows.iter().enumerate().skip(top + 1).take(bottom - top - 2) {
+                for (x, pixel) in row.iter().enumerate().take(right).skip(left) {
+                    assert!(pixel[2] <= 45, "{pixel:?} at {x}, {y}, {steps} steps, turned {turn}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_shows_the_whole_drawing() {
+        let mut drawer = start([1700, 1600]);
+        lock(&drawer.crew.shared().settings).brush =
+            brush::Brush { size: 1000.0, color: [250, 200, 20] };
+        // Every tile, much more than one frame takes.
+        for y in [200.0, 800.0, 1400.0] {
+            drawer.line(&[[0.0, y], [1700.0, y]], [30_000.0; 2]);
+        }
+        drawer.hand(Hand::Move([1.0, 1.0]));
+        drawer.settle().unwrap();
+        let show = |drawer: &Headless| {
+            let show = lock(&drawer.crew.shared().show);
+            let view = show.motion.view();
+            [[20.0, 20.0], [1680.0, 20.0], [850.0, 800.0], [20.0, 1580.0], [1680.0, 1580.0]]
+                .map(|place| view.to_window(place, show.window()))
+        };
+        let places = show(&drawer);
+        let screen = drawer.crew.stop().unwrap();
+        let colors = screen.look().unwrap();
+        for [x, y] in places {
+            let at = (y as usize * SIZE[0] as usize + x as usize) * 3;
+            assert_eq!(colors[at..at + 3], [250, 200, 20], "{x}, {y}");
+        }
+    }
+}

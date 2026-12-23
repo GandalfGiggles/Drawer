@@ -1,0 +1,12 @@
+[package]
+name = "marks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+wgpu.workspace = true

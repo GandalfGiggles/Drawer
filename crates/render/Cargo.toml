@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
+canvas.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 pollster.workspace = true

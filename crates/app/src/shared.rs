@@ -1,0 +1,250 @@
+//! What the threads know together. Each part is locked only for a moment.
+//!
+//! - The **window** thread takes what the hand does and passes it on. It never waits.
+//! - The **painter** has the drawing and puts strokes on it.
+//! - The **panels** thread makes the buttons and texts.
+//! - The **display** puts the newest of everything on the screen.
+//! - The **files** thread saves and opens.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::Sender;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use brush::Brush;
+use canvas::Patch;
+use render::{FrameRate, FrameStats, PanelPicture};
+
+use crate::motion::Motion;
+use crate::panel_thread::PanelEvent;
+
+#[derive(Default)]
+pub struct Shared {
+    pub bell: Bell,
+    pub show: Mutex<Show>,
+    pub fresh: Mutex<Fresh>,
+    pub panels: Mutex<PanelNews>,
+    pub settings: Mutex<Settings>,
+    pub status: Mutex<Status>,
+    /// The way to the panels thread, once it runs.
+    pub to_panels: OnceLock<Sender<PanelEvent>>,
+}
+
+impl Shared {
+    /// Something changed that the panels show.
+    pub fn refresh_panels(&self) {
+        self.to_panels(PanelEvent::Refresh);
+    }
+
+    pub fn to_panels(&self, event: PanelEvent) {
+        if let Some(panels) = self.to_panels.get() {
+            // If they are gone, Drawer is closing.
+            let _ = panels.send(event);
+        }
+    }
+
+    /// A short message for the user.
+    pub fn note(&self, text: impl Into<String>) {
+        lock(&self.status).note = Some(Note::new(text));
+        self.refresh_panels();
+    }
+}
+
+/// A thread that stopped with an error leaves its lock behind. What is in it still counts.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How the drawing is shown.
+pub struct Show {
+    pub motion: Motion,
+    /// In pixels of the screen, as all places here.
+    pub window: [u32; 2],
+    /// Pixels of the screen for one point. 2 means that everything is shown twice as big.
+    pub scale: f64,
+    pub screen_hz: Option<f64>,
+    /// The space between the panels: left, top, right, bottom.
+    pub region: [f64; 4],
+    /// Something lies over the drawing, such as a question.
+    pub covered: bool,
+    /// Somebody writes into a field.
+    pub typing: bool,
+    pub pointer: Option<[f64; 2]>,
+    /// The hand moves the drawing, and doesn't draw.
+    pub moving: bool,
+    /// Whether the drawing should go on filling the window.
+    pub fitted: bool,
+    pub size: [u32; 2],
+    pub paper: [u8; 3],
+}
+
+impl Default for Show {
+    fn default() -> Self {
+        Self {
+            motion: Motion::new(),
+            window: [1, 1],
+            scale: 1.0,
+            screen_hz: None,
+            region: [0.0, 0.0, 1.0, 1.0],
+            covered: false,
+            typing: false,
+            pointer: None,
+            moving: false,
+            fitted: true,
+            size: [1, 1],
+            paper: [255; 3],
+        }
+    }
+}
+
+impl Show {
+    pub fn window(&self) -> [f64; 2] {
+        self.window.map(f64::from)
+    }
+
+    pub fn over_canvas(&self, [x, y]: [f64; 2]) -> bool {
+        let [left, top, right, bottom] = self.region;
+        !self.covered && (left..right).contains(&x) && (top..bottom).contains(&y)
+    }
+
+    /// After the window or the panels changed.
+    pub fn refit(&mut self) {
+        if self.fitted {
+            let view = crate::motion::fit(self.size, self.region, self.window());
+            let window = self.window();
+            self.motion.jump(view, window);
+        }
+    }
+}
+
+/// New pixels, from the painter to the display.
+#[derive(Default)]
+pub struct Fresh {
+    pub started: Option<[u32; 2]>,
+    /// By row and column. If a tile changes twice before it is shown, only the last one counts.
+    pub patches: BTreeMap<[u32; 2], Patch>,
+    /// When the hand made the newest part of the stroke in here.
+    pub hand: Option<Instant>,
+    /// More tiles will come without anybody doing something.
+    pub more: bool,
+    /// How long the painter was busy.
+    pub painted: Duration,
+}
+
+#[derive(Default)]
+pub struct PanelNews {
+    pub picture: std::sync::Arc<PanelPicture>,
+    pub textures: Vec<egui::TexturesDelta>,
+}
+
+/// What the user can choose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub brush: Brush,
+    pub frame_rate: FrameRate,
+    /// Quick lines get thinner.
+    pub speed_pressure: bool,
+    /// Draws all the time, to measure. Otherwise Drawer rests when nothing changes.
+    pub keep_drawing: bool,
+}
+
+pub const SMALLEST_BRUSH: f32 = 1.0;
+pub const BIGGEST_BRUSH: f32 = 2000.0;
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            brush: Brush { size: 12.0, color: [20, 20, 24] },
+            frame_rate: FrameRate::MatchScreen,
+            speed_pressure: false,
+            keep_drawing: false,
+        }
+    }
+}
+
+/// Facts for the panels.
+#[derive(Clone, Default)]
+pub struct Status {
+    pub stats: Option<FrameStats>,
+    /// What draws.
+    pub graphics: String,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    /// The number of the drawing's state, see `History::state`.
+    pub state: u64,
+    /// How many jobs that can change the drawing the painter has finished.
+    pub finished: u64,
+    pub note: Option<Note>,
+    pub question: Option<Question>,
+}
+
+/// A short message that goes away by itself.
+#[derive(Clone)]
+pub struct Note {
+    pub text: String,
+    pub until: Instant,
+}
+
+impl Note {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), until: Instant::now() + Duration::from_secs(3) }
+    }
+}
+
+/// Something that the user has to answer first.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Question {
+    /// The drawing is not saved. What would happen to it?
+    Unsaved,
+    NewSize([u32; 2]),
+    /// Something did not work.
+    Problem(String),
+}
+
+/// Wakes the display.
+#[derive(Default)]
+pub struct Bell {
+    state: Mutex<Rung>,
+    sound: Condvar,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rung {
+    #[default]
+    No,
+    /// One new picture is enough.
+    Once,
+    /// The hand is moving, so more pictures will be needed right away.
+    More,
+    Quit,
+}
+
+impl Bell {
+    pub fn ring(&self, how: Rung) {
+        let mut state = lock(&self.state);
+        *state = (*state).max(how);
+        self.sound.notify_all();
+    }
+
+    /// What was rung since the last time.
+    pub fn take(&self) -> Rung {
+        let mut state = lock(&self.state);
+        let rung = *state;
+        if rung != Rung::Quit {
+            *state = Rung::No;
+        }
+        rung
+    }
+
+    /// Sleeps until somebody rings.
+    pub fn wait(&self) {
+        let state = lock(&self.state);
+        drop(self.sound.wait_while(state, |state| *state == Rung::No));
+    }
+
+    /// Sleeps for a while, unless Drawer closes.
+    pub fn sleep(&self, time: Duration) {
+        let state = lock(&self.state);
+        drop(self.sound.wait_timeout_while(state, time, |state| *state != Rung::Quit));
+    }
+}

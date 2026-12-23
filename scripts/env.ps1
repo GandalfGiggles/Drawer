@@ -24,3 +24,6 @@ $gnuBin = 'C:\msys64\ucrt64\bin'
 if ($drawerCompiler -eq 'gnu' -and ($env:Path -split ';') -notcontains $gnuBin) {
     $env:Path = "$env:Path;$gnuBin"
 }
+
+# Windows names another C compiler here for other projects. Drawer looks for the right one itself.
+foreach ($name in 'CC', 'CXX', 'AR') { Remove-Item "Env:$name" -ErrorAction Ignore }

@@ -1,0 +1,28 @@
+//! `.drawer` files. Each one is an SQLite database, which stays whole even if the power fails
+//! in the middle of a save.
+
+use canvas::View;
+
+mod error;
+mod open;
+mod save;
+
+pub use error::{OpenError, SaveError};
+pub use open::{Opened, open};
+pub use save::{Saved, save};
+
+/// Written into every file. A file with a higher number comes from a newer Drawer.
+/// Raise it only when older versions could no longer read the file correctly.
+const FORMAT: i32 = 1;
+/// "Drwr". Tells a drawing from any other SQLite file.
+const APPLICATION: i32 = 0x4472_7772;
+/// What the names of files end with.
+pub const EXTENSION: &str = "drawer";
+
+/// How the user left everything, to carry on in the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Desk {
+    pub view: Option<View>,
+    pub brush_size: f32,
+    pub brush_color: [u8; 3],
+}
