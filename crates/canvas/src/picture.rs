@@ -45,6 +45,13 @@ impl Patch {
         patch
     }
 
+    /// A tile that is everywhere like this pixel. Much quicker than looking at each one.
+    pub fn plain(pixel: u32) -> Self {
+        let mut one = [0];
+        premultiply(&mut one, &[pixel]);
+        Self(vec![one[0]; Self::LENGTH].into())
+    }
+
     pub fn fill(&mut self, pixels: &TilePixels) {
         premultiply(&mut self.0[..TILE * TILE], pixels);
         for level in 1..LEVELS {
@@ -161,6 +168,18 @@ mod tests {
             let [r, g, b, a] = pixel_parts(from);
             let times = |c: u8| ((f64::from(c) * f64::from(a)) / 255.0).round() as u8;
             assert_eq!(pixel_parts(to), [times(r), times(g), times(b), a]);
+        }
+    }
+
+    #[test]
+    fn a_plain_tile_is_like_any_other() {
+        for color in [[200, 30, 40, 255], [200, 30, 40, 77], [0; 4]].map(pixel) {
+            let (quick, slow) = (Patch::plain(color), Patch::new(&[color; TILE * TILE]));
+            for level in 0..LEVELS {
+                for y in 0..TILE >> level {
+                    assert_eq!(quick.row(level, y), slow.row(level, y));
+                }
+            }
         }
     }
 

@@ -16,9 +16,9 @@ const AFTERGLOW: Duration = Duration::from_millis(250);
 /// How soon to look again whether a hidden window can be seen.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// Tiles that are handed over in one frame. The rest comes with the next ones.
-const MOST_PATCHES: usize = 160;
+const MOST_PATCHES: usize = 80;
 /// Without a screen, one is made up.
-const NO_SCREEN: FrameRate = FrameRate::Fixed(160);
+const NO_SCREEN: FrameRate = FrameRate::Fixed(180);
 
 pub fn start(
     screen: Screen,
@@ -162,17 +162,18 @@ impl Display {
     }
 
     fn look(&self, now: Instant) -> Look {
-        let brush = lock(&self.shared.settings).brush;
+        let settings = *lock(&self.shared.settings);
         let mut show = lock(&self.shared.show);
         let window = show.window();
         let moved = show.motion.is_moving();
         show.motion.advance(now, window);
         let view = show.motion.view();
-        let radius = f64::from(brush.size) / 2.0 * view.zoom;
+        let radius = f64::from(settings.brush.size) / 2.0 * view.zoom;
         let line = show.scale.max(1.0);
         let ring = show
             .pointer
-            .filter(|&place| show.over_canvas(place) && !show.moving && radius > 2.0 * line)
+            .filter(|&place| show.over_canvas(place) && radius > 2.0 * line)
+            .filter(|_| !(show.moving || show.picking || settings.picking))
             .map(|place| Ring {
                 middle: place.map(|v| v as f32),
                 radius: radius as f32,

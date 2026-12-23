@@ -70,6 +70,8 @@ pub struct Show {
     /// Somebody writes into a field.
     pub typing: bool,
     pub pointer: Option<[f64; 2]>,
+    /// While `Alt` is down, a click takes a color from the drawing.
+    pub picking: bool,
     /// The hand moves the drawing, and doesn't draw.
     pub moving: bool,
     /// Whether the drawing should go on filling the window.
@@ -89,6 +91,7 @@ impl Default for Show {
             covered: false,
             typing: false,
             pointer: None,
+            picking: false,
             moving: false,
             fitted: true,
             size: [1, 1],
@@ -142,10 +145,14 @@ pub struct PanelNews {
 pub struct Settings {
     pub brush: Brush,
     /// Size and opacity of every other brush, first to draw, then to erase.
-    kept: [[(f32, f32); 4]; 2],
+    pub kept: [[(f32, f32); 4]; 2],
     pub frame_rate: FrameRate,
     /// Quick lines get thinner.
     pub speed_pressure: bool,
+    /// The pen, from -1 for a light hand to 1 for a firm one.
+    pub firmness: f32,
+    /// The next click takes a color from the drawing.
+    pub picking: bool,
     /// Draws all the time, to measure. Otherwise Drawer rests when nothing changes.
     pub keep_drawing: bool,
 }
@@ -160,6 +167,8 @@ impl Default for Settings {
             kept: [[(12.0, 1.0), (120.0, 1.0), (60.0, 1.0), (10.0, 1.0)], [(40.0, 1.0); 4]],
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
+            firmness: 0.0,
+            picking: false,
             keep_drawing: false,
         }
     }
@@ -172,6 +181,7 @@ impl Settings {
         self.kept[usize::from(now.erases)][now.kind as usize] = (now.size, now.opacity);
         let (size, opacity) = self.kept[usize::from(erases)][kind as usize];
         self.brush = Brush { kind, size, opacity, erases, ..now };
+        self.picking = false;
     }
 
     /// The brush that comes back after erasing.

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::tile::Tiles;
+use crate::tile::{Tiles, pixel_parts};
 
 /// The longest side that every graphics chip of the last ten years can show.
 pub const MAX_SIDE: u32 = 16384;
@@ -61,6 +61,23 @@ impl Document {
         let tiles = Tiles::new(self.width as usize, self.height as usize);
         self.layers.push(Layer { id, name, tiles });
         self.layers.last_mut().unwrap()
+    }
+
+    /// The color that is seen at this place, with all layers and the paper. `None` beside it.
+    pub fn color_at(&self, [x, y]: [f64; 2]) -> Option<[u8; 3]> {
+        let inside = |place: f64, side: u32| (0.0..f64::from(side)).contains(&place);
+        if !(inside(x, self.width) && inside(y, self.height)) {
+            return None;
+        }
+        let mut seen = self.paper.map(f32::from);
+        for layer in &self.layers {
+            let [color @ .., alpha] = pixel_parts(layer.tiles.pixel(x as usize, y as usize));
+            let alpha = f32::from(alpha) / 255.0;
+            for (seen, color) in seen.iter_mut().zip(color) {
+                *seen += (f32::from(color) - *seen) * alpha;
+            }
+        }
+        Some(seen.map(|color| color.round() as u8))
     }
 
     pub fn width(&self) -> u32 {

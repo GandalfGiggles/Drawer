@@ -1,14 +1,15 @@
 //! The panels around the canvas.
 
 use brush::Kind;
-use egui::{Button, ComboBox, DragValue, Key, Modal, Slider, Ui};
+use egui::containers::menu::{MenuButton, MenuConfig};
+use egui::{Button, ComboBox, DragValue, Key, Modal, PopupCloseBehavior, Slider, Ui};
 use render::{FrameRate, FrameStats};
 
 use crate::keys::COMMAND;
 use crate::shared::{BIGGEST_BRUSH, Question, SMALLEST_BRUSH, Settings, Show, Status};
 use crate::studio::{Action, Answer};
 
-const FIXED_RATES: [u32; 5] = [60, 120, 144, 160, 240];
+const FIXED_RATES: [u32; 6] = [60, 120, 144, 160, 180, 240];
 
 pub struct Facts {
     pub status: Status,
@@ -19,6 +20,8 @@ pub struct Facts {
     pub size: [u32; 2],
     /// The pointer is over the canvas.
     pub over_canvas: bool,
+    /// `Alt` is down, so a click takes a color.
+    pub picking: bool,
     /// The hand moves the drawing.
     pub moving: bool,
 }
@@ -33,6 +36,7 @@ impl Facts {
             angle: view.angle,
             size: show.size,
             over_canvas,
+            picking: show.picking,
             moving: show.moving,
         }
     }
@@ -90,6 +94,13 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
         picked = Some(Action::Eraser);
     }
     ui.color_edit_button_srgb(&mut settings.brush.color).on_hover_text("Color");
+    if ui
+        .selectable_label(settings.picking || facts.picking, "Pick")
+        .on_hover_text("Take a color from the drawing: I and click, or hold Alt and click.")
+        .clicked()
+    {
+        picked = Some(Action::Pick);
+    }
     let size = Slider::new(&mut settings.brush.size, SMALLEST_BRUSH..=BIGGEST_BRUSH);
     ui.add(size.logarithmic(true).suffix(" px").max_decimals(0)).on_hover_text("Size: [ and ]");
     let mut percent_opacity = settings.brush.opacity * 100.0;
@@ -97,8 +108,8 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     if ui.add(opacity.max_decimals(0)).on_hover_text("Opacity: drag, or click to type").changed() {
         settings.brush.opacity = percent_opacity / 100.0;
     }
-    ui.checkbox(&mut settings.speed_pressure, "Thinner when quick")
-        .on_hover_text("Makes up pressure from the speed of the mouse, so lines get thin ends.");
+    let stays = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    MenuButton::new("Pressure").config(stays).ui(ui, |ui| pressure(ui, settings));
     ui.separator();
     button(ui, true, "Fit", "0", Action::Fit);
     button(ui, true, "100%", "1", Action::FullSize);
@@ -106,6 +117,22 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     ui.label(format!("{}   {degrees:.0}\u{b0}", percent(facts.zoom)))
         .on_hover_text("Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag");
     actions.extend(picked);
+}
+
+fn pressure(ui: &mut Ui, settings: &mut Settings) {
+    ui.label("Pen").on_hover_text(
+        "Left: a light touch is enough. Right: you have to press harder.\n\
+         In the middle: exactly what the tablet says.",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Light hand");
+        ui.add(Slider::new(&mut settings.firmness, -1.0..=1.0).show_value(false));
+        ui.label("Firm hand");
+    });
+    ui.separator();
+    ui.label("Mouse");
+    ui.checkbox(&mut settings.speed_pressure, "Thinner when quick")
+        .on_hover_text("Makes up pressure from the speed of the mouse, so lines get thin ends.");
 }
 
 fn percent(zoom: f64) -> String {
@@ -145,16 +172,17 @@ fn frame_rate(ui: &mut Ui, rate: &mut FrameRate, screen_hz: Option<f64>) {
         (FrameRate::BatterySaver, _) => "Battery saver".to_owned(),
         (FrameRate::Unlimited, _) => "Unlimited".to_owned(),
     };
-    ComboBox::from_id_salt("frame rate").width(150.0).selected_text(name(*rate)).show_ui(
-        ui,
-        |ui| {
+    ComboBox::from_id_salt("frame rate")
+        .width(150.0)
+        .height(300.0)
+        .selected_text(name(*rate))
+        .show_ui(ui, |ui| {
             let fixed = FIXED_RATES.map(FrameRate::Fixed);
             let others = [FrameRate::BatterySaver, FrameRate::Unlimited];
             for choice in [FrameRate::MatchScreen].into_iter().chain(fixed).chain(others) {
                 ui.selectable_value(rate, choice, name(choice));
             }
-        },
-    );
+        });
     if let FrameRate::Fixed(rate) = rate {
         ui.add(DragValue::new(rate).range(10..=1000)).on_hover_text("Any other number");
     }
@@ -379,7 +407,10 @@ mod tests {
     #[test]
     fn boxes_can_be_ticked() {
         let mut bar = Bar::new();
+        bar.click("Pressure");
         bar.click("Thinner when quick");
+        // The first click only closes the menu.
+        bar.click("Undo");
         bar.click("Keep drawing to measure");
         assert!(bar.settings.speed_pressure && bar.settings.keep_drawing);
     }
@@ -416,11 +447,11 @@ mod tests {
     #[test]
     fn brushes_can_be_chosen() {
         let mut bar = Bar::new();
-        for text in ["Ink", "Soft", "Textured", "Pencil", "Eraser"] {
+        for text in ["Ink", "Soft", "Textured", "Pencil", "Eraser", "Pick"] {
             bar.click(text);
         }
         let mut wanted: Vec<_> = Kind::ALL.into_iter().map(Action::Choose).collect();
-        wanted.push(Action::Eraser);
+        wanted.extend([Action::Eraser, Action::Pick]);
         assert_eq!(bar.actions, wanted);
     }
 

@@ -5,13 +5,14 @@
 #   speed.ps1 -Weaker     with 2 cores and 2 painting threads, to see what a weaker PC would do
 # Other programs that are busy make the numbers worse.
 param([int[]]$Brushes = @(10, 50, 200, 500, 1000), [string]$Picture = '3840x2160',
-      [string]$Canvas = '4000x4000', [int]$Seconds = 4, [int]$Fps = 160, [switch]$Weaker,
-      [ValidateSet('ink', 'soft', 'textured', 'pencil')][string]$Kind = 'ink')
+      [string]$Canvas = '4000x4000', [int]$Seconds = 4, [int]$Fps = 180, [switch]$Weaker,
+      [ValidateSet('ink', 'soft', 'textured', 'pencil')][string]$Kind = 'ink',
+      [string]$Program)
 
 $ErrorActionPreference = 'Stop'
 $drawerRoot = Split-Path (Split-Path $PSScriptRoot)
 # Not the one in Drawer\app: somebody could be drawing in it.
-$program = Join-Path $drawerRoot 'build\gnu\release\Drawer.exe'
+if (-not $Program) { $Program = Join-Path $drawerRoot 'build\gnu\release\Drawer.exe' }
 $report = Join-Path ([IO.Path]::GetTempPath()) "drawer-speed-$PID.txt"
 $busy = (Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average
 Write-Output ('Brush: ' + $Kind)

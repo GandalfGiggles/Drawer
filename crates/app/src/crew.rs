@@ -5,10 +5,11 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use render::Screen;
+use render::{FrameRate, Screen};
 
 use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
+use crate::remember::{self, FILE};
 use crate::shared::{Rung, Shared, lock};
 use crate::speed_test::SpeedTest;
 use crate::studio::{Message, Studio, Tell};
@@ -51,7 +52,13 @@ impl Crew {
         lock(&shared.show).window = screen.size();
         {
             let mut settings = lock(&shared.settings);
-            settings.frame_rate = options.frame_rate;
+            let file = options.recovery.as_ref().map(|folder| folder.with_file_name(FILE));
+            if let Some(text) = file.and_then(|file| std::fs::read_to_string(file).ok()) {
+                remember::read(&text, &mut settings);
+            }
+            if options.frame_rate != FrameRate::MatchScreen {
+                settings.frame_rate = options.frame_rate;
+            }
             settings.choose(options.kind, false);
             settings.brush.size = options.brush.unwrap_or(settings.brush.size);
         }

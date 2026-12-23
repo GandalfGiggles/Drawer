@@ -4,6 +4,23 @@ mod speed;
 
 pub use speed::SpeedPressure;
 
+/// What a pen says besides its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pen {
+    /// 0 is no pressure, 1 is as hard as it goes.
+    pub pressure: f32,
+    /// As in `StrokePoint`.
+    pub tilt: [f32; 2],
+    /// It is held the wrong way round, with the eraser down.
+    pub eraser: bool,
+}
+
+/// How hard the pen seems to press for a light or a firm hand. With `firmness` 0 it is what the
+/// tablet says. Below, down to -1, a light touch is enough. Above, up to 1, it takes more.
+pub fn feel(pressure: f32, firmness: f32) -> f32 {
+    pressure.clamp(0.0, 1.0).powf((1.5 * firmness).exp2())
+}
+
 /// One place of a stroke. Every device gives all of it, also a mouse, so that brushes never
 /// need to know what is in the hand.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,5 +57,20 @@ impl StrokePoint {
     pub fn distance(&self, other: &Self) -> f32 {
         let (x, y) = (other.x - self.x, other.y - self.y);
         (x * x + y * y).sqrt()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_light_hand_gets_more_and_a_firm_one_less() {
+        for firmness in [-1.0, 0.0, 0.5, 1.0] {
+            assert_eq!((feel(0.0, firmness), feel(1.0, firmness)), (0.0, 1.0));
+            assert!(feel(0.3, firmness) < feel(0.31, firmness));
+        }
+        assert_eq!(feel(0.3, 0.0), 0.3);
+        assert!(feel(0.3, -1.0) > 0.6 && feel(0.3, 1.0) < 0.05);
     }
 }

@@ -18,7 +18,7 @@ use crate::crew::Crew;
 use crate::keys;
 use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
-use crate::platform::{self, FinePlace};
+use crate::platform::{self, PenNews, Tablet};
 use crate::shared::{Rung, lock};
 use crate::studio::{Action, Button, Held, Message, Tell, Wish};
 
@@ -34,9 +34,9 @@ pub fn run(mut options: Options) -> Result<(), Problem> {
     if options.speed_test.is_none() && options.recovery.is_none() {
         options.recovery = crate::recovery::usual_folder();
     }
-    let (event_loop, fine) = platform::event_loop()?;
+    let (event_loop, tablet) = platform::event_loop()?;
     let proxy = event_loop.create_proxy();
-    let mut drawer = Drawer { options, proxy, fine, open: None, result: Ok(()) };
+    let mut drawer = Drawer { options, proxy, tablet, open: None, result: Ok(()) };
     event_loop.run_app(&mut drawer)?;
     if let Some(mut open) = drawer.open {
         if drawer.result.is_err() {
@@ -50,7 +50,7 @@ pub fn run(mut options: Options) -> Result<(), Problem> {
 struct Drawer {
     options: Options,
     proxy: EventLoopProxy<Message>,
-    fine: FinePlace,
+    tablet: Tablet,
     open: Option<Open>,
     result: Result<(), Problem>,
 }
@@ -60,7 +60,7 @@ struct Open {
     window: Arc<Window>,
     crew: Crew,
     input: egui_winit::State,
-    fine: FinePlace,
+    tablet: Tablet,
     proxy: EventLoopProxy<Message>,
     modifiers: ModifiersState,
     held: Held,
@@ -79,7 +79,7 @@ impl ApplicationHandler<Message> for Drawer {
         if self.open.is_some() {
             return;
         }
-        match Open::new(event_loop, &self.options, &self.proxy, &self.fine) {
+        match Open::new(event_loop, &self.options, &self.proxy, &self.tablet) {
             Ok(open) => self.open = Some(open),
             Err(problem) => {
                 self.result = Err(problem);
@@ -108,6 +108,12 @@ impl ApplicationHandler<Message> for Drawer {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(open) = &mut self.open else { return };
+        let news = self.tablet.take_pen();
+        if !news.is_empty() && !open.testing {
+            let at = Instant::now();
+            open.on_pen(news, at);
+            open.after(event_loop);
+        }
         if open.appear.is_some_and(|at| at <= Instant::now()) {
             open.appear();
         }
@@ -120,7 +126,7 @@ impl Open {
         event_loop: &ActiveEventLoop,
         options: &Options,
         proxy: &EventLoopProxy<Message>,
-        fine: &FinePlace,
+        tablet: &Tablet,
     ) -> Result<Self, Problem> {
         let testing = options.speed_test.is_some();
         let window = Window::default_attributes()
@@ -133,6 +139,7 @@ impl Open {
             .with_active(!testing)
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(window)?);
+        platform::prepare(&window);
         let screen = Screen::new(Arc::clone(&window), &event_loop.owned_display_handle())?;
 
         let context = panel_thread::context();
@@ -153,7 +160,7 @@ impl Open {
             window,
             crew,
             input,
-            fine: fine.clone(),
+            tablet: tablet.clone(),
             proxy: proxy.clone(),
             modifiers: ModifiersState::empty(),
             held: Held::default(),
@@ -203,14 +210,14 @@ impl Open {
             }
             _ if self.testing => return,
             WindowEvent::CursorMoved { position, .. } => {
-                let place = self.fine.refine(&self.window, [position.x, position.y]);
-                self.crew.studio.pointer(Some(place), at);
+                let place = self.tablet.refine(&self.window, [position.x, position.y]);
+                self.crew.studio.mouse(Some(place), at);
                 if self.crew.studio.is_busy() {
                     // The panels have nothing to do with it.
                     return;
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.crew.studio.pointer(None, at),
+            WindowEvent::CursorLeft { .. } => self.crew.studio.mouse(None, at),
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => Button::Left,
@@ -235,11 +242,14 @@ impl Open {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 self.held.shift = self.modifiers.shift_key();
+                self.held.alt = self.modifiers.alt_key();
+                self.show_picking();
                 self.crew.studio.held = self.held;
             }
             WindowEvent::Focused(false) => {
                 // Whatever is let go now, nobody will tell.
                 self.held = Held::default();
+                self.show_picking();
                 self.crew.studio.held = self.held;
                 self.crew.studio.let_go(at);
             }
@@ -252,8 +262,55 @@ impl Open {
             _ => {}
         }
         if self.input.on_window_event(&self.window, event).repaint {
-            let input = self.input.take_egui_input(&self.window);
-            self.crew.shared().to_panels(PanelEvent::Input(Box::new(input)));
+            self.tell_panels();
+        }
+    }
+
+    fn tell_panels(&mut self) {
+        let input = self.input.take_egui_input(&self.window);
+        self.crew.shared().to_panels(PanelEvent::Input(Box::new(input)));
+    }
+
+    fn show_picking(&self) {
+        let mut show = lock(&self.crew.shared().show);
+        if show.picking != self.held.alt {
+            show.picking = self.held.alt;
+            drop(show);
+            self.crew.shared().bell.ring(Rung::Once);
+            self.crew.shared().refresh_panels();
+        }
+    }
+
+    fn on_pen(&mut self, news: Vec<PenNews>, at: Instant) {
+        let corner = self
+            .window
+            .inner_position()
+            .map_or([0.0; 2], |corner| [corner.x, corner.y].map(f64::from));
+        let scale = lock(&self.crew.shared().show).scale;
+        let mut events = Vec::new();
+        for news in news {
+            let studio = &mut self.crew.studio;
+            match news {
+                PenNews::At { desktop, pen, touches } => {
+                    let place = [desktop[0] - corner[0], desktop[1] - corner[1]];
+                    let pos = egui::Pos2::from(place.map(|v| (v / scale) as f32));
+                    let changed = studio.pen(place, pen, touches, at);
+                    if changed.is_none() && studio.is_busy() {
+                        // The panels have nothing to do with it.
+                        continue;
+                    }
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.extend(changed.map(|pressed| click(pos, pressed)));
+                }
+                PenNews::Gone => {
+                    studio.pen_gone(at);
+                    events.push(egui::Event::PointerGone);
+                }
+            }
+        }
+        if !events.is_empty() {
+            self.input.egui_input_mut().events.extend(events);
+            self.tell_panels();
         }
     }
 
@@ -366,5 +423,15 @@ impl Open {
             let file = pollster::block_on(answer);
             let _ = proxy.send_event(message(file.map(|file| file.path().to_owned())));
         });
+    }
+}
+
+/// The panels know only mice, so a pen is one for them.
+fn click(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
     }
 }

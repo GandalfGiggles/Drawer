@@ -10,12 +10,13 @@ use std::time::Instant;
 
 use brush::{Brush, Kind};
 use canvas::{Document, MAX_SIDE, View};
-use input::{SpeedPressure, StrokePoint};
+use input::{Pen, SpeedPressure, StrokePoint, feel};
 use project::Desk;
 
 use crate::files::{self, FileJob};
 use crate::options::Options;
 use crate::painter::{self, Job};
+use crate::remember;
 use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, lock};
 
 /// One step of the wheel.
@@ -95,6 +96,8 @@ pub enum Action {
     /// Erases, or draws again.
     Eraser,
     Brush,
+    /// The next click takes a color, or not any more.
+    Pick,
     Answer(Answer),
 }
 
@@ -129,6 +132,8 @@ enum Hold {
     Nothing,
     /// With pressure made up from the speed, or without.
     Drawing(Option<SpeedPressure>),
+    /// Takes colors from the drawing.
+    Picking,
     Moving,
     Turning,
 }
@@ -145,6 +150,8 @@ pub struct Held {
     pub space: bool,
     pub turn: bool,
     pub shift: bool,
+    /// Takes a color.
+    pub alt: bool,
 }
 
 pub struct Studio {
@@ -157,6 +164,11 @@ pub struct Studio {
     max_side: u32,
     pub held: Held,
     hold: Hold,
+    /// The pen, if it is one that points now.
+    pen: Option<Pen>,
+    pen_touches: bool,
+    /// The settings as they are in their file.
+    remembered: String,
     /// The button that holds it.
     button: Button,
     path: Option<PathBuf>,
@@ -187,6 +199,9 @@ impl Studio {
             max_side: max_side.min(MAX_SIDE),
             held: Held::default(),
             hold: Hold::Nothing,
+            pen: None,
+            pen_touches: false,
+            remembered: String::new(),
             button: Button::Left,
             path: None,
             changes: 0,
@@ -197,6 +212,7 @@ impl Studio {
             then: None,
             wishes: VecDeque::new(),
         };
+        studio.remembered = remember::write(&lock(&studio.shared.settings));
         let [width, height] = options.canvas.map(|side| side.clamp(1, studio.max_side));
         let document = Document::new(width, height).expect("a possible size");
         studio.start(Box::new(document), None);
@@ -230,17 +246,65 @@ impl Studio {
     }
 
     /// Lets everything finish that was begun, such as a save.
-    pub fn finish(self) {
+    pub fn finish(mut self) {
+        self.remember();
         drop((self.painter, self.files));
         for thread in self.threads {
             let _ = thread.join();
         }
     }
 
+    /// Keeps the settings for the next start, if they changed.
+    fn remember(&mut self) {
+        let text = remember::write(&lock(&self.shared.settings));
+        if text != self.remembered {
+            let _ = self.files.send(FileJob::Remember(text.clone()));
+            self.remembered = text;
+        }
+    }
+
     // The hand
 
+    /// A pen is over or on this place of the window. Returns whether it began to touch it or
+    /// stopped doing so.
+    pub fn pen(&mut self, place: [f64; 2], pen: Pen, touches: bool, at: Instant) -> Option<bool> {
+        self.pen = Some(pen);
+        self.pointer(Some(place), at);
+        if touches == self.pen_touches {
+            return None;
+        }
+        self.pen_touches = touches;
+        if touches {
+            self.button_down(Button::Left, at);
+        } else {
+            self.button_up(Button::Left, at);
+        }
+        Some(touches)
+    }
+
+    /// The pen is too far away now. Returns whether it touched until now.
+    pub fn pen_gone(&mut self, at: Instant) -> bool {
+        let touched = std::mem::take(&mut self.pen_touches);
+        if touched {
+            self.button_up(Button::Left, at);
+        }
+        self.pen = None;
+        self.pointer(None, at);
+        touched
+    }
+
+    /// The mouse moved, or left. While a pen is there, only the pen counts.
+    pub fn mouse(&mut self, place: Option<[f64; 2]>, at: Instant) {
+        if self.pen_touches || (self.pen.is_some() && place.is_none()) {
+            return;
+        }
+        self.pen = None;
+        self.pointer(place, at);
+    }
+
     /// The pointer is at this place of the window, or left it.
-    pub fn pointer(&mut self, place: Option<[f64; 2]>, at: Instant) {
+    fn pointer(&mut self, place: Option<[f64; 2]>, at: Instant) {
+        let firmness = lock(&self.shared.settings).firmness;
         let mut show = lock(&self.shared.show);
         let before = std::mem::replace(&mut show.pointer, place);
         let (Some(place), window) = (place, show.window()) else {
@@ -257,7 +321,11 @@ impl Studio {
                 });
                 let point =
                     stroke_point(&show.motion.view(), place, window, at, self.begun, pressure);
+                let point = with_pen(point, self.pen, firmness);
                 let _ = self.painter.send(Job::Move { point, at });
+            }
+            Hold::Picking => {
+                let _ = self.painter.send(Job::Pick(show.motion.view().to_canvas(place, window)));
             }
             Hold::Moving => {
                 if let Some(before) = before {
@@ -298,14 +366,24 @@ impl Studio {
             self.hold = Hold::Turning;
         } else if self.held.space || button == Button::Middle {
             self.hold = Hold::Moving;
+        } else if self.held.alt || lock(&self.shared.settings).picking {
+            let place = show.motion.view().to_canvas(place, show.window());
+            let _ = self.painter.send(Job::Pick(place));
+            self.hold = Hold::Picking;
+            return true;
         } else {
-            let settings = *lock(&self.shared.settings);
+            let mut settings = *lock(&self.shared.settings);
+            if self.pen.is_some_and(|pen| pen.eraser) {
+                // Only for this stroke.
+                settings.choose(settings.brush.kind, true);
+            }
             let [x, y] = place.map(|v| v / show.scale);
-            let speed =
-                settings.speed_pressure.then(|| SpeedPressure::new(x, y, seconds(self.begun, at)));
+            let speed = (settings.speed_pressure && self.pen.is_none())
+                .then(|| SpeedPressure::new(x, y, seconds(self.begun, at)));
             let pressure = speed.as_ref().map(SpeedPressure::pressure);
             let view = show.motion.view();
             let point = stroke_point(&view, place, show.window(), at, self.begun, pressure);
+            let point = with_pen(point, self.pen, settings.firmness);
             let brush = settings.brush;
             let _ = self.painter.send(Job::Down { brush, point, at });
             self.hold = Hold::Drawing(speed);
@@ -325,6 +403,16 @@ impl Studio {
 
     /// Ends what the hand is doing.
     pub fn let_go(&mut self, at: Instant) {
+        if matches!(self.hold, Hold::Picking) {
+            let mut settings = lock(&self.shared.settings);
+            settings.picking = false;
+            // Whoever takes a color wants to draw with it.
+            let kind = settings.brush.kind;
+            settings.choose(kind, false);
+            drop(settings);
+            self.shared.refresh_panels();
+        }
+        let firmness = lock(&self.shared.settings).firmness;
         let mut show = lock(&self.shared.show);
         show.moving = false;
         if let Hold::Drawing(speed) = &mut self.hold {
@@ -334,7 +422,8 @@ impl Studio {
                     speed.next(x, y, seconds(self.begun, at))
                 });
                 let view = show.motion.view();
-                stroke_point(&view, place, show.window(), at, self.begun, pressure)
+                let point = stroke_point(&view, place, show.window(), at, self.begun, pressure);
+                with_pen(point, self.pen, firmness)
             });
             let _ = self.painter.send(Job::Up { last, at });
             self.changes += 1;
@@ -387,6 +476,11 @@ impl Studio {
             Action::Choose(kind) => self.choose(|_| (kind, false)),
             Action::Eraser => self.choose(|now| (now.kind, !now.erases)),
             Action::Brush => self.choose(|now| (now.kind, false)),
+            Action::Pick => {
+                lock(&self.shared.settings).picking ^= true;
+                self.shared.bell.ring(Rung::Once);
+                self.shared.refresh_panels();
+            }
             Action::Answer(answer) => self.answer(answer),
         }
     }
@@ -680,7 +774,7 @@ impl Studio {
             Message::OpenFrom(Some(path)) => self.go_on(Then::OpenThis(path)),
             Message::OpenFrom(None) => {}
             Message::Hand(hand, at) => match hand {
-                Hand::Move(place) => self.pointer(Some(place), at),
+                Hand::Move(place) => self.mouse(Some(place), at),
                 Hand::Down => {
                     self.button_down(Button::Left, at);
                 }
@@ -691,7 +785,10 @@ impl Studio {
                     self.act(action);
                 }
             }
-            Message::Tick => self.autosave(),
+            Message::Tick => {
+                self.autosave();
+                self.remember();
+            }
             Message::Recovered(Ok(())) => {}
             Message::Recovered(Err(problem)) => {
                 self.autosaved = None;
@@ -740,6 +837,14 @@ fn stroke_point(
     let [x, y] = view.to_canvas(place, window).map(|v| v as f32);
     let point = StrokePoint::mouse(x, y, seconds(begun, at));
     StrokePoint { pressure: pressure.unwrap_or(point.pressure), ..point }
+}
+
+fn with_pen(point: StrokePoint, pen: Option<Pen>, firmness: f32) -> StrokePoint {
+    pen.map_or(point, |pen| StrokePoint {
+        pressure: feel(pen.pressure, firmness),
+        tilt: pen.tilt,
+        ..point
+    })
 }
 
 /// Tells the window if a thread breaks. Without it Drawer would only stop answering.

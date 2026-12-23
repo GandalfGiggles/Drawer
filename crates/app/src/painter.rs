@@ -39,6 +39,8 @@ pub enum Job {
         last: Option<StrokePoint>,
         at: Instant,
     },
+    /// Takes the color at this place of the canvas.
+    Pick([f64; 2]),
     Undo,
     Redo,
     /// Another drawing.
@@ -140,6 +142,13 @@ impl Painter {
                 }
                 self.finish();
                 self.publish();
+            }
+            Job::Pick(place) => {
+                let Some(color) = self.document.color_at(place) else { return };
+                let mut settings = lock(&self.shared.settings);
+                settings.brush.color = color;
+                drop(settings);
+                self.shared.refresh_panels();
             }
             Job::Undo => {
                 self.finish();

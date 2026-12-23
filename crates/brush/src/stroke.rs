@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use canvas::{Change, Document, Patch, TILE, Tile};
+use canvas::{Change, Document, Patch, TILE, Tile, pixel};
 use input::StrokePoint;
 use rayon::prelude::*;
 
@@ -295,6 +295,13 @@ fn draw_tile(
     const NOTHING: &[u32] = &[0; TILE * TILE];
     let before = under.before.as_ref().map_or(NOTHING, |tile| tile.pixels());
     let pixels = Tile::change(under.now.get_or_insert_with(Tile::empty));
+    if under.solid && brush.opacity == 1.0 {
+        // Everything that was there is hidden, or gone.
+        let [r, g, b] = brush.color;
+        let color = if brush.erases { 0 } else { pixel([r, g, b, 255]) };
+        pixels.fill(color);
+        return Some(Patch::plain(color));
+    }
     for y in changed.top..changed.bottom {
         let row = y * TILE + changed.left..y * TILE + changed.right;
         let (new, old) = (&mut pixels[row.clone()], &before[row.clone()]);

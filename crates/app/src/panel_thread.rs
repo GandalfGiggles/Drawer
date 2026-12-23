@@ -123,6 +123,9 @@ fn run(
             now.frame_rate = settings.frame_rate;
         }
         now.speed_pressure ^= settings.speed_pressure != before.speed_pressure;
+        if settings.firmness != before.firmness {
+            now.firmness = settings.firmness;
+        }
         now.keep_drawing ^= settings.keep_drawing != before.keep_drawing;
     }
 

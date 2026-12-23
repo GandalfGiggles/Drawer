@@ -8,6 +8,7 @@ use canvas::Document;
 use project::{Desk, EXTENSION, Saved};
 
 use crate::recovery::Recovery;
+use crate::remember::FILE;
 use crate::studio::{Alarm, Message, Tell};
 
 pub enum FileJob {
@@ -37,6 +38,8 @@ pub enum FileJob {
     },
     /// Nothing is unsaved any more.
     ClearRecovery,
+    /// The settings that stay for the next start.
+    Remember(String),
     /// Drawer has to stop, but not because the user wanted to.
     KeepRecovery,
     /// Opens what a crash left behind.
@@ -105,6 +108,14 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
                 tell(Message::Recovered(result));
             }
             FileJob::ClearRecovery => recovery.iter_mut().for_each(Recovery::clear),
+            FileJob::Remember(text) => {
+                if let Some(folder) = folder {
+                    let (file, new) =
+                        (folder.with_file_name(FILE), folder.with_file_name("settings.new"));
+                    // If it does not work, the next start only has the old settings.
+                    let _ = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &file));
+                }
+            }
             FileJob::KeepRecovery => keep = true,
             FileJob::Restore { desk } => {
                 let Some(orphan) = &orphan else { continue };

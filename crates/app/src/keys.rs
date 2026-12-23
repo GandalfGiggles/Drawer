@@ -45,6 +45,7 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
     match (letter.as_str(), code) {
         ("e", _) => Some(Action::Eraser),
         ("b", _) => Some(Action::Brush),
+        ("i", _) => Some(Action::Pick),
         ("[", _) | (_, Some(KeyCode::BracketLeft)) => Some(Action::Smaller),
         ("]", _) | (_, Some(KeyCode::BracketRight)) => Some(Action::Bigger),
         _ => None,
@@ -79,6 +80,7 @@ mod tests {
         assert_eq!(press("1", command), Some(Action::FullSize));
         assert_eq!(press("e", ModifiersState::empty()), Some(Action::Eraser));
         assert_eq!(press("b", ModifiersState::empty()), Some(Action::Brush));
+        assert_eq!(press("i", ModifiersState::empty()), Some(Action::Pick));
         let german = action(
             &Key::Character("+".into()),
             Some(KeyCode::BracketRight),

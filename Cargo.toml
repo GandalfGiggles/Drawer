@@ -31,7 +31,7 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 # egui-wgpu 0.38 needs wgpu 30, so the two are updated together.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
 # The same version that winit uses, so nothing is built twice.
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Input", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_Input", "Win32_UI_Input_Pointer", "Win32_UI_WindowsAndMessaging"] }
 winit = "0.30.13"
 
 # Line numbers in crash reports, without gigabytes of debug files.

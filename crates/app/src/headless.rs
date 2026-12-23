@@ -183,6 +183,7 @@ mod tests {
     use std::path::PathBuf;
 
     use canvas::pixel_parts;
+    use input::Pen;
 
     use super::*;
     use crate::shared::Question;
@@ -540,7 +541,7 @@ mod tests {
         drawer.hand(Hand::Move([600.0, 400.0]));
         drawer.hand(Hand::Down);
         drawer.hand(Hand::Move([700.0, 420.0]));
-        drawer.crew.studio.pointer(None, drawer.time);
+        drawer.crew.studio.mouse(None, drawer.time);
         drawer.hand(Hand::Up);
         let (_, state) = drawer.document().unwrap();
         assert!(state != 0 && !drawer.crew.studio.is_busy());
@@ -743,6 +744,135 @@ mod tests {
         write_png(Path::new(&file), screen.size(), &screen.look().unwrap()).unwrap();
     }
 
+    /// How wide the line is in this column of the drawing.
+    fn width_at(document: &Document, x: usize) -> usize {
+        let tiles = &document.layers[0].tiles;
+        (0..document.height() as usize).filter(|&y| pixel_parts(tiles.pixel(x, y))[3] > 127).count()
+    }
+
+    /// A line with a pen, from the left to the right. `pressure` gets the part of the way.
+    fn pen_line(drawer: &mut Headless, y: f64, eraser: bool, pressure: impl Fn(f64) -> f32) {
+        let place = |t: f64| {
+            let show = lock(&drawer.crew.shared().show);
+            show.motion.view().to_window([200.0 + 1200.0 * t, y], show.window())
+        };
+        let places: Vec<_> =
+            (0..=100).map(|i| f64::from(i) / 100.0).map(|t| (t, place(t))).collect();
+        let studio = &mut drawer.crew.studio;
+        let near = |pressure| Pen { pressure, tilt: [0.0; 2], eraser };
+        assert_eq!(studio.pen(places[0].1, near(0.0), false, Instant::now()), None);
+        for (i, &(t, place)) in places.iter().enumerate() {
+            let changed = studio.pen(place, near(pressure(t)), true, Instant::now());
+            assert_eq!(changed, (i == 0).then_some(true));
+            // What Windows makes of the pen for the mouse must not disturb it.
+            studio.mouse(Some([5.0, 5.0]), Instant::now());
+            studio.mouse(None, Instant::now());
+        }
+        let end = places[places.len() - 1].1;
+        assert_eq!(studio.pen(end, near(0.0), false, Instant::now()), Some(false));
+        assert!(!studio.pen_gone(Instant::now()));
+    }
+
+    #[test]
+    fn a_pen_draws_with_pressure() {
+        let mut drawer = start([1700, 1600]);
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(100.0, [0; 3]);
+        // For the mouse. The pen knows better.
+        lock(&drawer.crew.shared().settings).speed_pressure = true;
+        pen_line(&mut drawer, 800.0, false, |t| t as f32);
+        let (document, _) = drawer.document().unwrap();
+        let widths = [300, 800, 1300].map(|x| width_at(&document, x));
+        for (width, wanted) in widths.into_iter().zip([13, 52, 92]) {
+            assert!(width.abs_diff(wanted) <= 3, "{widths:?}");
+        }
+
+        // A light hand gets wider lines with the same pressure.
+        act(&mut drawer, Action::Undo);
+        lock(&drawer.crew.shared().settings).firmness = -1.0;
+        pen_line(&mut drawer, 800.0, false, |_| 0.25);
+        let (document, _) = drawer.document().unwrap();
+        assert!(width_at(&document, 800) > 55);
+
+        // The other end of the pen erases, and afterwards everything is as it was.
+        let before = lock(&drawer.crew.shared().settings).brush;
+        lock(&drawer.crew.shared().settings).firmness = 0.0;
+        pen_line(&mut drawer, 800.0, true, |_| 1.0);
+        assert_eq!(lock(&drawer.crew.shared().settings).brush, before);
+        let (document, _) = drawer.document().unwrap();
+        assert!((30..45).contains(&(60usize.saturating_sub(width_at(&document, 800)))));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_pen_that_goes_away_ends_its_line() {
+        let mut drawer = start([1700, 1600]);
+        let pen = Pen { pressure: 1.0, tilt: [0.0; 2], eraser: false };
+        let studio = &mut drawer.crew.studio;
+        studio.pen([500.0, 300.0], pen, true, Instant::now());
+        studio.pen([600.0, 400.0], pen, true, Instant::now());
+        assert!(studio.is_busy());
+        assert!(studio.pen_gone(Instant::now()));
+        assert!(!studio.is_busy());
+        let (document, state) = drawer.document().unwrap();
+        assert!(state > 0 && document.layers[0].tiles.filled().count() > 0);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn colors_can_be_picked() {
+        let mut drawer = start([1700, 1600]);
+        let color = |drawer: &Headless| lock(&drawer.crew.shared().settings).brush.color;
+        let place = |drawer: &Headless, place| {
+            let show = lock(&drawer.crew.shared().show);
+            show.motion.view().to_window(place, show.window())
+        };
+        lock(&drawer.crew.shared().settings).brush = brush::Brush::ink(80.0, [200, 30, 90]);
+        drawer.line(&[[300.0, 500.0], [1200.0, 500.0]], [3000.0; 2]);
+        lock(&drawer.crew.shared().settings).brush.color = [0; 3];
+        let (before, state) = drawer.document().unwrap();
+
+        // Once, with the key. It draws nothing, and the eraser is over.
+        act(&mut drawer, Action::Eraser);
+        act(&mut drawer, Action::Pick);
+        let on_line = place(&drawer, [700.0, 500.0]);
+        drawer.hand(Hand::Move(on_line));
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Up);
+        assert!(same(&before, &drawer.document().unwrap().0));
+        assert_eq!(color(&drawer), [200, 30, 90]);
+        let settings = *lock(&drawer.crew.shared().settings);
+        assert!(!settings.picking && !settings.brush.erases);
+
+        // With Alt, also while moving. Beside the drawing nothing changes.
+        drawer.crew.studio.held.alt = true;
+        drawer.hand(Hand::Down);
+        let on_paper = place(&drawer, [700.0, 900.0]);
+        drawer.hand(Hand::Move(on_paper));
+        let beside = place(&drawer, [-20.0, 900.0]);
+        drawer.hand(Hand::Move(beside));
+        drawer.hand(Hand::Up);
+        assert_eq!(drawer.document().unwrap().1, state);
+        assert_eq!(color(&drawer), [255; 3]);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn settings_stay_for_the_next_start() {
+        let folder = Folder::new("remember");
+        let drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        {
+            let mut settings = lock(&drawer.crew.shared().settings);
+            settings.frame_rate = render::FrameRate::Fixed(180);
+            settings.firmness = 0.5;
+        }
+        drawer.crew.stop();
+        let drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        let settings = *lock(&drawer.crew.shared().settings);
+        assert_eq!(settings.frame_rate, render::FrameRate::Fixed(180));
+        assert_eq!(settings.firmness, 0.5);
+        drawer.crew.stop();
+    }
+
     #[test]
     fn it_rests_when_nothing_happens() {
         let mut drawer = start([1700, 1600]);
@@ -774,7 +904,7 @@ mod tests {
             drawer.settle().unwrap();
             let [left, top, right, bottom] =
                 lock(&drawer.crew.shared().show).region.map(|side| side as usize);
-            drawer.crew.studio.pointer(None, drawer.time); // And with it the ring.
+            drawer.crew.studio.mouse(None, drawer.time); // And with it the ring.
             let colors = drawer.crew.stop().unwrap().look().unwrap();
             let rows = colors.as_chunks::<3>().0.as_chunks::<{ SIZE[0] as usize }>().0;
             for (y, row) in rows.iter().enumerate().skip(top + 1).take(bottom - top - 2) {
