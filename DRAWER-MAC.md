@@ -31,10 +31,10 @@ A plain, very fast drawing app in Rust (winit, wgpu, egui) for Windows and Mac, 
 3. **Ask once for everything that is missing**, then install after a yes:
    - Apple's Command Line Tools: `xcode-select --install`. A window opens that the user has to accept. All of Xcode is not needed.
    - Rust, only from `https://rustup.rs`, with `--profile minimal`. The code asks for version 1.100.1 by itself (`rust-toolchain.toml`).
-   - GitHub's `gh`, if it is not there and Git can't get at the repository.
-4. **Get the code.** It is private: `https://github.com/GandalfGiggles/Drawer`. The Mac has to be signed in to GitHub as `GandalfGiggles`, or as somebody who was invited. If it is not, the user signs in themselves with `gh auth login`. Never ask for a password or a token in the chat.
+   - GitHub's `gh`, if it is not there. Only needed later, for uploading.
+4. **Get the code.** It is public, so getting it needs no sign-in: `https://github.com/GandalfGiggles/Drawer`. Only uploading does: for that the user signs in themselves as `GandalfGiggles`, with `gh auth login`. Never ask for a password or a token in the chat.
    ```
-   gh repo clone GandalfGiggles/Drawer ~/Drawer/code
+   git clone https://github.com/GandalfGiggles/Drawer.git ~/Drawer/code
    cd ~/Drawer/code
    git switch -c mac
    ```
@@ -94,7 +94,7 @@ To compare, the PC (Ryzen 7 5800H, RTX 3060, 3840×2160): 180 fps with 50 and 20
 - `crates/project/tests/format-1.drawer` and `format-2.drawer` have to open for ever. If the file format has to change, ask first.
 - Only libraries that allow paid apps: MIT, Apache, BSD, zlib, public domain and the like. Never GPL.
 - **No smoothing and no stabiliser of any kind.** The user wants the imperfections of their hand.
-- Mac work goes on the branch `mac`, with a commit at each point that works. Ask the user before the first push. Don't push to `main`, and don't make the repository public. The Windows chat brings `mac` into `main` after it has tested it there.
+- Mac work goes on the branch `mac`, with a commit at each point that works. Ask the user before the first push. Don't push to `main`. The repository is public: put nothing private into it. The Windows chat brings `mac` into `main` after it has tested it there.
 - `PROGRESS.md` and the first plan are only on the PC. Keep your own notes in `~/Drawer/PROGRESS-MAC.md`: what works, what is next, measured speeds, decisions, known problems. If something has to change on Windows too, write it there.
 - Not built here, and only when the user asks: stage 8, the tip pictures from `.abr` brushes.
 
