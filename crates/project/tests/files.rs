@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use brush::{Brush, Kind, Recipe};
 use canvas::{Blend, Document, LayerInfo, TILE, Tile, TilePixels, View};
-use project::{Desk, OpenError, Saved, export, open, open_picture, save};
+use project::{Desk, ExportAs, OpenError, Saved, export, open, open_picture, save};
 
 const DESK: Desk = Desk {
-    view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5 }),
+    view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5, mirrored: false }),
     brush: Brush {
         kind: Kind::Pencil,
         size: 17.3,
@@ -715,7 +715,8 @@ fn exported_pictures_look_like_the_drawing() {
     let document = drawing();
     for paper in [true, false] {
         // The second time there is a file already.
-        export(&document, &path, paper).unwrap();
+        let how = if paper { ExportAs::Paper } else { ExportAs::SeeThrough };
+        export(&document, &path, how).unwrap();
         let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
         let mut picture = png::Decoder::new(file).read_info().unwrap();
         let mut colors = vec![0; picture.output_buffer_size().unwrap()];
@@ -742,7 +743,43 @@ fn exported_pictures_look_like_the_drawing() {
         }
     }
     assert_eq!(folder.files(), ["a.png"]);
-    assert!(export(&document, &folder.0.join("no such folder/a.png"), true).is_err());
+    let nowhere = folder.0.join("no such folder/a.png");
+    assert!(export(&document, &nowhere, ExportAs::Paper).is_err());
+}
+
+#[test]
+fn small_pictures_look_nearly_like_the_drawing() {
+    let folder = Folder::new("small");
+    let path = folder.0.join("a.jpg");
+    let drawing = drawing();
+    // Also if the last tiles and the last blocks of the encoder are not full.
+    for part in [[0, 0, 1000, 700], [0, 0, 259, 131], [100, 0, 101, 300], [0, 0, 1, 1]] {
+        let document = drawing.cropped(part);
+        export(&document, &path, ExportAs::Small).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+        let seen = open_picture(&path).unwrap();
+        let size = [document.width(), document.height()];
+        assert_eq!([seen.width(), seen.height()], size);
+        // Some places everywhere, and all four corners.
+        let [right, bottom] = size.map(|side| side - 1);
+        let some = (0..3000).map(|i| [i * 7919 % size[0], i * 104_729 % size[1]]);
+        let places = some.chain([[0, 0], [right, 0], [0, bottom], [right, bottom]]);
+        let differences: Vec<_> = places
+            .map(|place| place.map(f64::from))
+            .flat_map(|place| {
+                let (a, b) = (document.color_at(place).unwrap(), seen.color_at(place).unwrap());
+                [0, 1, 2].map(|i| a[i].abs_diff(b[i]))
+            })
+            .collect();
+        let most = differences.iter().max().unwrap();
+        let usual = differences.iter().map(|&d| f64::from(d)).sum::<f64>();
+        let usual = usual / differences.len() as f64;
+        // The sample is noisy, and that is the hardest thing for a JPEG.
+        assert!(usual < 4.0 && *most < 60, "{size:?}: {usual} usually, {most} at most");
+    }
+    assert_eq!(folder.files(), ["a.jpg"]);
+    let nowhere = folder.0.join("no such folder/a.jpg");
+    assert!(export(&drawing, &nowhere, ExportAs::Small).is_err());
 }
 
 #[test]
