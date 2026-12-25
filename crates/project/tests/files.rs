@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use brush::{Brush, Kind, Recipe};
 use canvas::{Blend, Document, LayerInfo, TILE, Tile, TilePixels, View};
-use project::{Desk, OpenError, Saved, export, open, save};
+use project::{Desk, OpenError, Saved, export, open, open_picture, save};
 
 const DESK: Desk = Desk {
     view: Some(View { middle: [1234.5, -67.25], zoom: 0.37, angle: 1.5 }),
@@ -144,10 +144,17 @@ fn later_saves_write_only_what_changed() {
     save(&opened.document, &OTHER_DESK, &path, Some(&opened.saved)).unwrap();
     check(&opened.document, &OTHER_DESK, &path);
 
-    // Now the file is not the one from the last save any more, so everything is written.
-    save(&document, &DESK, &path, Some(&saved)).unwrap();
+    // Now the file is not the one from the last save any more, so everything is written. What
+    // somebody else has drawn stays too.
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
     check(&document, &DESK, &path);
-    assert_eq!(folder.files(), ["a.drawer"]);
+    let other = folder.0.join("a (other version).drawer");
+    assert_eq!(saved.other.as_ref(), Some(&other));
+    check(&opened.document, &OTHER_DESK, &other);
+    assert_eq!(folder.files(), ["a (other version).drawer", "a.drawer"]);
+    // From now on it is the one from the last save again.
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    assert_eq!((saved.other, folder.files().len()), (None, 2));
 }
 
 #[test]
@@ -166,15 +173,252 @@ fn a_file_can_disappear_or_be_replaced() {
     let document = drawing();
     let saved = save(&document, &DESK, &path, None).unwrap();
     std::fs::remove_file(&path).unwrap();
-    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    let mut saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    assert_eq!(saved.other, None);
     check(&document, &DESK, &path);
-    std::fs::write(&path, "something else").unwrap();
-    save(&document, &DESK, &path, Some(&saved)).unwrap();
-    check(&document, &DESK, &path);
-    // Under another name everything is written too.
+    for name in ["a (other version).drawer", "a (other version 2).drawer"] {
+        std::fs::write(&path, "something else").unwrap();
+        saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+        check(&document, &DESK, &path);
+        let other = folder.0.join(name);
+        assert_eq!(std::fs::read(&other).unwrap(), b"something else");
+        assert_eq!(saved.other, Some(other));
+    }
+    // Under another name everything is written too. Whoever chose it knows what was there.
     let other = folder.0.join("b.drawer");
-    save(&document, &DESK, &other, Some(&saved)).unwrap();
+    std::fs::write(&other, "something else").unwrap();
+    let saved = save(&document, &DESK, &other, Some(&saved)).unwrap();
     check(&document, &DESK, &other);
+    assert_eq!((saved.other, folder.files().len()), (None, 4));
+}
+
+/// Two computers that share a folder each save their copy once. Then one takes the place of the
+/// other.
+#[test]
+fn a_copy_that_was_saved_as_often_is_not_taken_for_the_same_file() {
+    let folder = Folder::new("as-often");
+    let (mine, theirs) = (folder.0.join("a.drawer"), folder.0.join("b.drawer"));
+    let mut document = drawing();
+    let saved = save(&document, &DESK, &mine, None).unwrap();
+    std::fs::copy(&mine, &theirs).unwrap();
+    let mut opened = open(&theirs, DESK).unwrap();
+    put(&mut opened.document, 0, 0, &noise(10, 1));
+    save(&opened.document, &OTHER_DESK, &theirs, Some(&opened.saved)).unwrap();
+    put(&mut document, 0, 1, &noise(11, 1));
+    let saved = save(&document, &DESK, &mine, Some(&saved)).unwrap();
+    // As a program that syncs folders does it.
+    std::fs::rename(&theirs, &mine).unwrap();
+    put(&mut document, 0, 2, &noise(12, 1));
+    let saved = save(&document, &DESK, &mine, Some(&saved)).unwrap();
+    check(&document, &DESK, &mine);
+    check(&opened.document, &OTHER_DESK, &saved.other.expect("the other version is kept"));
+}
+
+/// A program that syncs folders does not ask: its file can arrive in the middle of a save.
+#[cfg(unix)]
+#[test]
+fn a_file_that_arrives_during_a_save_does_not_swallow_it() {
+    let folder = Folder::new("arrives");
+    let (path, theirs) = (folder.0.join("a.drawer"), folder.0.join("b.drawer"));
+    let mut document = drawing();
+    let saved = save(&document, &DESK, &path, None).unwrap();
+    save(&drawing(), &OTHER_DESK, &theirs, None).unwrap();
+    // Somebody who reads holds the save up right before its end, and then the other file comes.
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM info;").unwrap();
+    let (from, to) = (theirs, path.clone());
+    let sync = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::rename(from, to).unwrap();
+        drop(reader);
+    });
+    put(&mut document, 0, 0, &noise(20, 1));
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    sync.join().unwrap();
+    check(&document, &DESK, &path);
+    check(&drawing(), &OTHER_DESK, &saved.other.expect("the file that arrived is kept"));
+}
+
+/// The same while everything is written anew, which takes longer.
+#[cfg(unix)]
+#[test]
+fn a_file_that_arrives_while_everything_is_written_is_kept() {
+    let folder = Folder::new("arrives-late");
+    let (path, theirs) = (folder.0.join("a.drawer"), folder.0.join("b.drawer"));
+    let mut document = Document::new(4000, 2000).unwrap();
+    for index in 0..300 {
+        put(&mut document, 0, index, &noise(index as u32, 1));
+    }
+    let saved = save(&drawing(), &DESK, &path, None).unwrap();
+    save(&drawing(), &OTHER_DESK, &theirs, None).unwrap();
+    let (part, place) = (folder.0.join("a.drawer.part"), path.clone());
+    let sync = std::thread::spawn(move || {
+        while !part.exists() {
+            std::thread::yield_now();
+        }
+        std::fs::rename(theirs, place).unwrap();
+        part.exists()
+    });
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    // Otherwise this computer was too busy to try it.
+    if sync.join().unwrap() {
+        check(&document, &DESK, &path);
+        check(&drawing(), &OTHER_DESK, &saved.other.expect("the file that arrived is kept"));
+    }
+}
+
+/// Two Drawers have the same drawing open, and one waits until the other one is done.
+#[test]
+fn two_that_save_at_once_do_not_mix() {
+    let folder = Folder::new("at-once");
+    let path = folder.0.join("a.drawer");
+    let mut document = drawing();
+    let saved = save(&document, &DESK, &path, None).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE; UPDATE info SET value = 5 WHERE name = 'saves'").unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    put(&mut document, 0, 0, &noise(20, 1));
+    let saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    other.join().unwrap();
+    check(&document, &DESK, &path);
+    check(&drawing(), &DESK, &saved.other.expect("the other version is kept"));
+}
+
+/// Two Drawers have a file open, and one saves while the other one is still reading it.
+#[test]
+fn a_file_that_is_saved_while_it_is_read_comes_in_one_piece() {
+    let folder = Folder::new("read-while-saved");
+    let path = folder.0.join("a.drawer");
+    // So many tiles that reading them takes a while.
+    let mut document = Document::new(4000, 4000).unwrap();
+    document.add_layer(2, String::new());
+    let tile = Tile::from_pixels(&noise(1, 64));
+    for layer in &mut document.layers {
+        for index in 0..layer.tiles.len() {
+            layer.tiles.set(index, Some(tile.clone()));
+        }
+    }
+    // The other one saves a little later each time, so that it is in the middle at least once,
+    // whatever the computer.
+    for wait in [2, 4, 8, 16] {
+        let before = save(&document, &DESK, &path, None).unwrap().note();
+        let file = path.clone();
+        let reading = std::thread::spawn(move || open(&file, DESK).unwrap());
+        std::thread::sleep(Duration::from_millis(wait));
+        // As a save does it, only quicker: the first tile goes, and the number is new.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute_batch(
+                "BEGIN IMMEDIATE; DELETE FROM tiles WHERE layer = 2 AND row = 0 AND col = 0;
+                 UPDATE info SET value = 5 WHERE name = 'saves'; COMMIT",
+            )
+            .unwrap();
+        let opened = reading.join().unwrap();
+        // Whichever of the two it got, the number that it keeps is that of the one.
+        let got_old = opened.saved.note() == before;
+        let first = opened.document.layers[1].tiles.get(0);
+        assert_eq!(first.is_some(), got_old, "the tiles of one version and the number of another");
+    }
+}
+
+/// After a crash there is only a note about the file.
+#[test]
+fn a_later_run_can_tell_whether_a_file_is_still_the_same() {
+    let folder = Folder::new("note");
+    let path = folder.0.join("a.drawer");
+    let mut document = drawing();
+    let note = save(&document, &DESK, &path, None).unwrap().note();
+    let known = Saved::from_note(&path, &note).unwrap();
+    assert_eq!(known.is_at(&path), Some(true));
+    assert_eq!(known.is_at(&folder.0.join("b.drawer")), None);
+    put(&mut document, 0, 0, &noise(20, 1));
+    let saved = save(&document, &DESK, &path, Some(&known)).unwrap();
+    check(&document, &DESK, &path);
+    assert_eq!((saved.other, known.is_at(&path)), (None, Some(false)));
+    // For whoever still knows the first one, it is somebody else's now.
+    let saved = save(&drawing(), &OTHER_DESK, &path, Some(&known)).unwrap();
+    check(&drawing(), &OTHER_DESK, &path);
+    check(&document, &DESK, &saved.other.expect("the other version is kept"));
+    std::fs::write(&path, "something else").unwrap();
+    assert_eq!(known.is_at(&path), Some(false));
+    for wrong in ["", "5", "a b", "1 2 3"] {
+        assert!(Saved::from_note(&path, wrong).is_none(), "{wrong}");
+    }
+}
+
+/// Some disks count letters and some count bytes. In Hindi a letter needs three.
+#[test]
+fn the_other_version_of_a_very_long_name_fits_too() {
+    for name in ["n".repeat(236), "\u{928}".repeat(78)] {
+        let folder = Folder::new("long");
+        let path = folder.0.join(format!("{name}.drawer"));
+        let saved = save(&drawing(), &DESK, &path, None).unwrap();
+        std::fs::write(&path, "something else").unwrap();
+        let saved = save(&drawing(), &DESK, &path, Some(&saved)).unwrap();
+        check(&drawing(), &DESK, &path);
+        let other = saved.other.expect("the other version is kept");
+        assert_eq!(std::fs::read(&other).unwrap(), b"something else");
+        assert!(other.file_name().unwrap().to_str().unwrap().starts_with(&name[..210]));
+    }
+}
+
+/// In Finder a drawing can get another name or another folder while it is open.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_drawing_that_was_moved_stays_the_same_file() {
+    let folder = Folder::new("moved");
+    let mut document = drawing();
+    let mut saved = save(&document, &DESK, &folder.0.join("a.drawer"), None).unwrap();
+    // After a save, after a save of what has changed, and after opening it.
+    for (i, name) in ["ä नया.drawer", "sub/a.drawer", "sub/b.drawer", "c.drawer"].iter().enumerate()
+    {
+        let (old, new) = (saved.path.clone(), folder.0.join(name));
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        put(&mut document, 0, i, &noise(2000 + i as u32, 1));
+        saved = save(&document, &DESK, &old, Some(&saved)).unwrap();
+        assert_eq!(saved.path.canonicalize().unwrap(), new.canonicalize().unwrap());
+        assert!(saved.other.is_none() && !old.exists());
+        check(&document, &DESK, &new);
+        if i == 2 {
+            saved = open(&saved.path, DESK).unwrap().saved;
+        }
+    }
+    std::fs::remove_dir(folder.0.join("sub")).unwrap();
+    // Another size means that everything is written again, but it is still the same file.
+    let (old, small) = (saved.path.clone(), Document::new(300, 200).unwrap());
+    std::fs::rename(&old, folder.0.join("d.drawer")).unwrap();
+    saved = save(&small, &DESK, &old, Some(&saved)).unwrap();
+    assert!(saved.other.is_none() && !old.exists());
+    check(&small, &DESK, &saved.path);
+    std::fs::rename(&saved.path, &old).unwrap();
+    saved = save(&document, &DESK, &saved.path.clone(), Some(&saved)).unwrap();
+    assert!(saved.other.is_none());
+    assert_eq!(folder.files(), ["c.drawer"]);
+
+    // Out of the trash comes nothing. The drawing is saved where it was.
+    let (path, trash) = (saved.path.clone(), folder.0.join(".Trash"));
+    std::fs::create_dir(&trash).unwrap();
+    std::fs::rename(&path, trash.join("c.drawer")).unwrap();
+    let before = std::fs::read(trash.join("c.drawer")).unwrap();
+    put(&mut document, 0, 20, &noise(3000, 1));
+    saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    assert_eq!(saved.path, path);
+    check(&document, &DESK, &path);
+    assert_eq!(std::fs::read(trash.join("c.drawer")).unwrap(), before);
+
+    // It was moved, and then became another drawing.
+    let new = folder.0.join("d.drawer");
+    std::fs::rename(&path, &new).unwrap();
+    let other = save(&drawing(), &OTHER_DESK, &folder.0.join("e.drawer"), None).unwrap();
+    std::fs::write(&new, std::fs::read(&other.path).unwrap()).unwrap();
+    saved = save(&document, &DESK, &path, Some(&saved)).unwrap();
+    assert_eq!(saved.path, path);
+    check(&document, &DESK, &path);
+    check(&drawing(), &OTHER_DESK, &new);
 }
 
 #[test]
@@ -220,6 +464,26 @@ fn a_save_that_fails_leaves_the_old_file() {
         check(&document, &DESK, &path);
     }
     assert_eq!(folder.files(), ["a.drawer"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn it_says_why_a_file_can_not_be_read_or_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("not-allowed");
+    let path = folder.0.join("a.drawer");
+    save(&drawing(), &DESK, &path, None).unwrap();
+    let may = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    may(&path, 0o000);
+    for problem in [open(&path, DESK).err(), open_picture(&path).err()] {
+        assert_eq!(problem.unwrap().to_string(), "Drawer is not allowed to read this file");
+    }
+    may(&folder.0, 0o500);
+    let problem = save(&drawing(), &DESK, &folder.0.join("b.drawer"), None).err();
+    may(&folder.0, 0o700);
+    assert_eq!(problem.unwrap().to_string(), "the file or its folder can't be written to");
 }
 
 #[test]
@@ -285,6 +549,79 @@ fn damaged_bytes_never_crash() {
     }
     println!("{refused} of 60 refused");
     assert!(refused > 20);
+}
+
+/// Leaves a file as a crash in the middle of a save does: half of the new tiles are in it, and
+/// beside it is the journal with what was there before.
+fn cut_off(path: &Path) {
+    let journal = PathBuf::from(format!("{}-journal", path.display()));
+    let file = rusqlite::Connection::open(path).unwrap();
+    // With so little memory the changes go to the disk before the end, as in a big save.
+    let half = "PRAGMA cache_size = 1; BEGIN IMMEDIATE; UPDATE tiles SET pixels = zeroblob(70000)";
+    file.execute_batch(half).unwrap();
+    let left = [path, &journal].map(|file| std::fs::read(file).unwrap());
+    // This takes it back, so it is put there again.
+    drop(file);
+    for (file, bytes) in [path, &journal].into_iter().zip(left) {
+        std::fs::write(file, bytes).unwrap();
+    }
+}
+
+/// Opening takes back what a cut-off save has done. Where nothing can be written, it can't.
+#[cfg(unix)]
+#[test]
+fn a_save_that_was_cut_off_and_can_t_be_repaired_is_put_into_words() {
+    use std::os::unix::fs::PermissionsExt;
+    let may = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for only_read in ["the file", "the folder", "both"] {
+        let folder = Folder::new("cut-off-and-refused");
+        let path = folder.0.join("a.drawer");
+        save(&drawing(), &DESK, &path, None).unwrap();
+        cut_off(&path);
+        if only_read != "the folder" {
+            may(&path, 0o400);
+        }
+        if only_read != "the file" {
+            may(&folder.0, 0o500);
+        }
+        let problem = open(&path, DESK).err();
+        may(&folder.0, 0o700);
+        may(&path, 0o600);
+        let words = "its last save was cut off, and here Drawer is not allowed to repair it";
+        assert_eq!(problem.unwrap().to_string(), words, "{only_read} can only be read");
+        // Nothing is lost.
+        check(&drawing(), &DESK, &path);
+    }
+}
+
+/// The journal of the old file would be put into the new one by whoever opens it next.
+#[test]
+fn a_save_over_one_that_was_cut_off_stays_whole() {
+    let folder = Folder::new("journal");
+    let path = folder.0.join("a.drawer");
+    save(&drawing(), &DESK, &path, None).unwrap();
+    cut_off(&path);
+    assert_eq!(folder.files(), ["a.drawer", "a.drawer-journal"]);
+    // As after a restore, or Save As: everything is written without a look at the old file.
+    let mut new = drawing();
+    put(&mut new, 0, 3, &noise(1000, 3));
+    save(&new, &DESK, &path, None).unwrap();
+    check(&new, &DESK, &path);
+    assert_eq!(folder.files(), ["a.drawer"]);
+    // The file itself was taken away, and its journal stayed.
+    cut_off(&path);
+    std::fs::remove_file(&path).unwrap();
+    save(&new, &DESK, &path, None).unwrap();
+    check(&new, &DESK, &path);
+    assert_eq!(folder.files(), ["a.drawer"]);
+    // What is left of the old file is no database any more.
+    cut_off(&path);
+    std::fs::write(&path, b"nothing that can be read").unwrap();
+    save(&new, &DESK, &path, None).unwrap();
+    check(&new, &DESK, &path);
+    assert_eq!(folder.files(), ["a.drawer"]);
 }
 
 /// Saves over and over until it is killed. Only runs when the next test starts it.
