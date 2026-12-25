@@ -329,9 +329,10 @@ impl Sheet {
         let Some(picture) = &self.picture else { return };
         let (sin, cos) = look.view.angle.sin_cos();
         let [sin, cos] = [sin / look.view.zoom, cos / look.view.zoom].map(|v| v as f32);
+        let side = look.view.side() as f32;
         let ring = look.ring.unwrap_or(Ring { middle: [0.0; 2], radius: 0.0, line: 0.0 });
         let settings = Settings {
-            turn: [cos, -sin, sin, cos],
+            turn: [side * cos, -sin, side * sin, cos],
             middle: look.view.middle.map(|v| v as f32),
             window_middle: window.map(|side| side as f32 / 2.0),
             size: picture.size.map(|side| side as f32),

@@ -23,8 +23,12 @@ impl Lines {
         let (dark, light) = (Color32::from_black_alpha(170), Color32::from_white_alpha(230));
         for (width, color) in [(3.0 * self.width, dark), (self.width, light)] {
             for places in &self.loops {
-                let places = places.iter().map(|&place| Pos2::from(place)).collect();
-                let line = Shape::closed_line(places, Stroke::new(width, color));
+                let places: Vec<_> = places.iter().map(|&place| Pos2::from(place)).collect();
+                let line = match places[..] {
+                    // There and back again along the same line is more than egui can do.
+                    [from, to] => Shape::line_segment([from, to], Stroke::new(width, color)),
+                    _ => Shape::closed_line(places, Stroke::new(width, color)),
+                };
                 tessellator.tessellate_shape(line, &mut mesh);
             }
         }
@@ -134,5 +138,19 @@ impl LinePainter {
         pass.set_vertex_buffer(0, corners.slice(..));
         pass.set_index_buffer(order.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_places_make_a_line_too() {
+        let two = vec![[10.0, 10.0], [110.0, 60.0]];
+        let mesh = Lines { loops: vec![two], handles: Vec::new(), width: 2.0 }.mesh();
+        assert!(!mesh.indices.is_empty() && mesh.vertices.iter().all(|v| !v.pos.any_nan()));
+        let bounds = mesh.calc_bounds();
+        assert!(bounds.contains(Pos2::new(60.0, 35.0)) && bounds.width() < 110.0, "{bounds:?}");
     }
 }
