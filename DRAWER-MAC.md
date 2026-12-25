@@ -129,8 +129,9 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 - Layers: the layers below and above the active one are flattened once per tile (`canvas\src\flat.rs`) and used again while drawing, so many layers cost little. Blend modes are only Normal, Multiply and Screen, because this works exactly only for them.
 - Something that is moved is shown by the graphics chip (`render\src\sheet.wgsl`); the drawing does not change until it lands, then the processor calculates it (`canvas\src\lift.rs`). Whole moves, flips and quarter turns are exact. While it is lifted and when it lands, the screen waits for all tiles, so nothing flickers.
 - Everything but strokes is in `app\src\edit.rs`. Selections can be undone but are not in the file.
-- Photos: `project\src\picture.rs` reads PNG, JPEG, WebP and BMP (libraries `image` and `moxcms`), turns them as the camera says, and changes the strong colors of phones to the usual ones. On a Mac the system reads what these libraries can't, such as HEIC, TIFF and the raw files of cameras (`project\src\mac_picture.rs`). A photo becomes a drawing without a file, so saving asks for a name and never touches the photo. Export is still only PNG.
+- Photos: `project\src\picture.rs` reads PNG, JPEG, WebP and BMP (libraries `image` and `moxcms`), turns them as the camera says, and changes the strong colors of phones to the usual ones. On a Mac the system reads what these libraries can't, such as HEIC, TIFF and the raw files of cameras (`project\src\mac_picture.rs`). A photo becomes a drawing without a file, so saving asks for a name and never touches the photo. Export writes PNG with the paper, PNG without it, and JPEG (`project\src\export.rs`).
 - Crop and resize are in `canvas\src\size.rs`. An undo step with another size keeps all tiles of the drawing there was, and the next save writes a new file, because every tile has another place.
+- Copies are made in `canvas\src\copied.rs`. On a Mac other programs get them as a PNG, and Drawer takes pictures and files from others (`app\src\clipboard.rs`). On Windows it works only inside of Drawer so far. What is pasted is a new layer that can be moved at once.
 - Colors: the calculation is in `canvas\src\adjust.rs`, and once more in `sheet.wgsl` for the picture while the sliders move. **Change both together**; a test compares them (`new_colors_look_the_same_before_and_after`).
 - Another tool keeps new colors and a moved piece, but only `Enter` or Done crops.
 - egui: never ask one thing inside of `ui.data_mut`, it waits for itself. And a slider says `changed` for mere rounding.
@@ -139,7 +140,8 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 - The pen: `app\src\platform.rs` takes the pointer messages of Windows before winit does, because winit makes fingers of pens and gives old places the newest pressure. Every place since the last message is used, without the guesses of Windows. A Mac does it another way, see below.
 - Own brushes: `brush\src\own.rs` draws them, `app\src\maker.rs` is the panel, `app\src\shelf.rs` the files. Each brush is a text file in `brushes` beside the `recovery` folder and can be copied to another computer. Changes are kept by themselves, at most 15 seconds later and when Drawer closes. A drawing only remembers the number of the brush (`brush_own`), not the brush. Without it, ink is chosen.
 - Marks of an own brush add up to the tone of the tip but never further, so grain and soft edges stay. Own tips are 256 x 256 pixels, so they get soft when a brush is much bigger than that.
-- `settings.txt` beside the `recovery` folder keeps the frame rate, "thinner when quick" and the pen setting.
+- `settings.txt` beside the `recovery` folder keeps the frame rate, "thinner when quick", the pen setting, whether the color panel is open, and the last 14 colors that something was painted with.
+- The color panel is `app\src\colors.rs`.
 - `code\crates\project\tests\format-1.drawer` and `format-2.drawer` are files of these formats. **They have to open for ever.** If the format changes, add a new sample and keep the old one.
 - `app\src\home.rs` finds the folder for all of this. If there is no `Drawer data` yet, it makes one with a copy of what is in `%LOCALAPPDATA%\Drawer`, where everything was until stage 6; the old folder stays. Where nothing can be written beside the program, the old place is used.
 - The icon: `scripts\icon.ps1` draws it from circles and lines (no font), `app\build.rs` puts it into the program with the library `winresource`, which works with both toolchains. For the Mac `scripts/icon-mac.py` draws the same "Dih" at every size, as a rounded sheet with a margin, into `app\icon.icns`. Run it again if `icon.ps1` changes.
@@ -170,19 +172,25 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 | | |
 |---|---|
 | Draw | left button |
+| A straight line | hold `Shift` and click: from the end of the last line to where the button comes up. `Esc` cancels while it is held |
 | Brushes: ink, soft, textured, pencil | `1` `2` `3` `4` |
 | Eraser, and back | `E`. It erases with the brush you had |
 | Back to the brush | `B` |
 | The own brush used last | `5`, all of them with "My brushes" |
+| The panel for the color | click on the color in the bar at the top |
+| Back to the color before | `X`. Two colors can take turns |
 | Take a color from the drawing | `I` and click, or hold `Alt` and click or drag |
 | Fill, wand (one color) | `G`, `W` |
 | Select a box, or around something | `M`, `L`. `Shift` adds, `Alt` takes away |
 | Select all / nothing / the opposite | `Cmd+A` / `Cmd+D` / `Cmd+Shift+I` |
+| Select what is painted on the layer, or move or soften the edge | "Selection" in the bar at the top |
 | Clear what is selected | `Delete` |
-| Move, scale, turn | `V` or `Cmd+T`. `Enter` is done, `Esc` cancels, `Shift` changes the shape or turns in steps of 15° |
+| Copy / as it is seen / cut / paste | `Cmd+C` / `Cmd+Shift+C` / `Cmd+X` / `Cmd+V`. What is selected of the layer, or all of it. `Cmd+Shift+C` takes all layers together with the paper |
+| Move, scale, turn | `V` or `Cmd+T`. `Enter` is done, `Esc` cancels, `Shift` changes the shape or turns in steps of 15°. Arrow keys move it by a pixel, with `Shift` by ten |
 | Brightness and colors | `Cmd+U`. Of the layer, or of what is selected on it |
 | Crop | `C`, drag a box or a handle, then `Enter`. It begins at the selection |
 | Resize the drawing | `Cmd+Alt+I` |
+| Turn or flip the whole drawing | "Picture" in the bar at the top |
 | Add a picture as a layer | `Cmd+Shift+O`, or drop the file into the window. In a new, empty drawing it opens as its own |
 | New layer / copy of the layer | `Cmd+Shift+N` / `Cmd+J` |
 | Export again / export as | `Cmd+E` / `Cmd+Shift+E` |
@@ -191,6 +199,8 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 | Move | hold `Space` and drag, or drag with the middle button |
 | On the trackpad of a Mac | two fingers move, pinching zooms, turning turns, a double tap with two fingers shows the whole drawing or 100% |
 | Whole drawing / 100% | `Cmd+0` / `Cmd+1` |
+| See it as in a mirror | `H`, or "Mirror". Only the view is mirrored, never the drawing |
+| Only the drawing, without bars and panels | `Tab`, and once more to have them back |
 | Brush size | `[` and `]` |
 | Undo / redo | `Cmd+Z` / `Cmd+Shift+Z` or `Cmd+Y` |
 | Save / as / numbered copy | `Cmd+S` / `Cmd+Shift+S` / `Cmd+Alt+S` |
