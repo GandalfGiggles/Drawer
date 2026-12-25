@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 
 use bytemuck::Zeroable;
-use canvas::{Blend, LEVELS, Patch, Placement, Recolor, TILE, View, level_place};
+use canvas::{Blend, LEVELS, Patch, Placement, Recolor, TILE, View};
 use wgpu::util::StagingBelt;
 
 /// The space around the drawing. Drawer blends in plain sRGB, as Photoshop does, so these are
@@ -12,6 +12,11 @@ const AROUND: [f32; 3] = [0.16, 0.16, 0.17];
 
 /// How many bytes are handed over in one piece: about 40 tiles.
 const PIECE: u64 = 4 << 20;
+/// So many tiles beside each other go together at most.
+const TOGETHER: usize = 8;
+/// Graphics chips like pictures that start every so many bytes, and want their lines to start
+/// every 256.
+const START: u64 = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -238,14 +243,14 @@ impl Sheet {
     pub fn update(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        patches: impl IntoIterator<Item = (Part, [u32; 2], Patch)>,
+        patches: &[(Part, [u32; 2], Patch)],
     ) {
         let Some(picture) = &self.picture else { return };
-        const SIZE: u64 = Patch::LENGTH as u64 * 4;
-        const {
-            assert!(SIZE <= PIECE && SIZE != 0);
-        }
-        for (part, [column, row], patch) in patches {
+        // Those beside each other go together. For the graphics chip and its driver, one big
+        // picture is much less work than many small ones.
+        let rows = patches.chunk_by(|a, b| a.0 == b.0 && [a.1[0] + 1, a.1[1]] == b.1);
+        for tiles in rows.flat_map(|row| row.chunks(TOGETHER)) {
+            let (part, [column, row], _) = tiles[0];
             let texture = match part {
                 Part::Drawing => &picture.texture,
                 Part::Piece => &picture.lifted[0],
@@ -253,28 +258,41 @@ impl Sheet {
                 Part::Gone => &picture.lifted[2],
             };
             let [wide, high] = [texture.width(), texture.height()].map(|side| side / TILE as u32);
-            if column >= wide || row >= high {
-                // Meant for a piece that is not there any more.
+            // The others are meant for a piece that is not there any more.
+            let space = if row < high { wide.saturating_sub(column) as usize } else { 0 };
+            let tiles = &tiles[..tiles.len().min(space)];
+            if tiles.is_empty() {
                 continue;
             }
-            let size = NonZeroU64::new(SIZE).expect("checked above");
-            let space = self.belt.allocate(size, NonZeroU64::new(512).expect("not 0"));
+            let (places, length) = places(tiles.len());
+            let length = NonZeroU64::new(length as u64).expect("there are tiles");
+            let space = self.belt.allocate(length, NonZeroU64::new(START).expect("not 0"));
             match space.get_mapped_range_mut() {
-                Ok(mut space) => space.slice(..).copy_from_slice(patch.bytes()),
+                Ok(mut space) => {
+                    for (i, (_, _, patch)) in tiles.iter().enumerate() {
+                        for (level, (start, line)) in places.iter().enumerate() {
+                            let side = TILE >> level;
+                            for y in 0..side {
+                                let at = start + y * line + i * side * 4;
+                                let pixels = bytemuck::cast_slice(patch.row(level, y));
+                                space.slice(at..at + side * 4).copy_from_slice(pixels);
+                            }
+                        }
+                    }
+                }
                 Err(problem) => {
-                    eprintln!("A tile did not reach the graphics chip: {problem}");
+                    eprintln!("Some tiles did not reach the graphics chip: {problem}");
                     continue;
                 }
             }
-            for level in 0..LEVELS {
-                let (start, across) = level_place(level);
+            for (level, (start, line)) in places.into_iter().enumerate() {
                 let side = (TILE >> level) as u32;
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer: space.buffer(),
                         layout: wgpu::TexelCopyBufferLayout {
-                            offset: space.offset() + start as u64 * 4,
-                            bytes_per_row: Some(across as u32 * 4),
+                            offset: space.offset() + start as u64,
+                            bytes_per_row: Some(line as u32),
                             rows_per_image: None,
                         },
                     },
@@ -284,11 +302,20 @@ impl Sheet {
                         origin: wgpu::Origin3d { x: column * side, y: row * side, z: 0 },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                    wgpu::Extent3d {
+                        width: tiles.len() as u32 * side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
         }
         self.belt.finish_and_recall_on_submit(encoder);
+    }
+
+    #[cfg(test)]
+    pub fn drawing_texture(&self) -> wgpu::Texture {
+        self.picture.as_ref().expect("a drawing").texture.clone()
     }
 
     /// Fills the whole window.
@@ -368,6 +395,19 @@ fn piece_settings(look: &Look) -> Settings {
     }
 }
 
+/// How a row of tiles lies in memory: where each size starts, how far apart its lines are, and how
+/// long all of it is. All in bytes.
+fn places(tiles: usize) -> ([(usize, usize); LEVELS], usize) {
+    let mut end = 0;
+    let places = std::array::from_fn(|level| {
+        let side = TILE >> level;
+        let (start, line) = (end, (tiles * side * 4).next_multiple_of(256));
+        end += (line * side).next_multiple_of(START as usize);
+        (start, line)
+    });
+    (places, end)
+}
+
 /// For whole tiles in all sizes.
 fn tiles_texture(device: &wgpu::Device, name: &str, size: [u32; 2]) -> wgpu::Texture {
     let size = size.map(|side| side.next_multiple_of(TILE as u32));
@@ -393,7 +433,124 @@ fn texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{News, Screen};
+
+    /// All pixels of one size of the drawing, as the graphics chip has them.
+    fn look(screen: &Screen, texture: &wgpu::Texture, level: usize) -> Vec<u32> {
+        let [wide, high] = [texture.width(), texture.height()].map(|side| side >> level);
+        let line = (wide * 4).next_multiple_of(256);
+        let (device, queue) = screen.device_and_queue();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(line * high),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..texture.as_image_copy() },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(line),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d { width: wide, height: high, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+        screen.wait();
+        let bytes = buffer.get_mapped_range(..).unwrap();
+        let lines = bytes.chunks_exact(line as usize);
+        lines.flat_map(|line| bytemuck::cast_slice(&line[..wide as usize * 4]).to_vec()).collect()
+    }
+
+    /// Another picture for each number.
+    fn patch(number: u32) -> Patch {
+        let mut value = number | 1;
+        let mut pixels = Box::new([0; TILE * TILE]);
+        for pixel in pixels.iter_mut() {
+            value ^= value << 13;
+            value ^= value >> 17;
+            value ^= value << 5;
+            *pixel = value | 255 << 24;
+        }
+        Patch::new(&pixels)
+    }
+
+    #[test]
+    fn tiles_arrive_where_they_belong_alone_and_together() {
+        let mut screen = Screen::without_window([64, 64]).unwrap();
+        // 21 tiles wide and 3 high.
+        let size = [2650, 300];
+        screen.bring(News { started: Some(size), ..News::default() });
+        // A whole row, a row with gaps, and one that ends where the next begins.
+        let there = |column: u32, row: u32| match row {
+            0 => true,
+            1 => ![0, 5, 7, 8, 19].contains(&column),
+            _ => column < 4 || column == 20,
+        };
+        let places: Vec<_> =
+            (0..3).flat_map(|row| (0..21).map(move |column| [column, row])).collect();
+        let places: Vec<_> = places.into_iter().filter(|&[c, r]| there(c, r)).collect();
+        let number = |[column, row]: [u32; 2]| 1000 * row + column * 8 + 3;
+        let patches: Vec<_> =
+            places.iter().map(|&place| (Part::Drawing, place, patch(number(place)))).collect();
+        // Nobody needs these any more: there is no piece, and the drawing ends before them.
+        let late = [(Part::Piece, [0, 0]), (Part::Piece, [1, 0]), (Part::Gone, [3, 2])];
+        let late = late.map(|(part, place)| (part, place, patch(1)));
+        let beyond =
+            [[20, 0], [21, 0], [0, 3]].map(|place| (Part::Drawing, place, patch(number(place))));
+        let mut patches: Vec<_> = late.into_iter().chain(patches).chain(beyond).collect();
+        // Another part, or another row, may begin at the column after the last one. Each starts
+        // a picture of its own.
+        let extra = [[10, 2], [6, 2], [7, 1]];
+        patches.push((Part::Gone, [9, 2], patch(1)));
+        patches.extend(extra.map(|place| (Part::Drawing, place, patch(number(place)))));
+        screen.bring(News { patches, ..News::default() });
+        let there = |column, row| there(column, row) || extra.contains(&[column, row]);
+        let texture = screen.drawing_texture();
+        for level in 0..LEVELS {
+            let side = TILE >> level;
+            let pixels = look(&screen, &texture, level);
+            for (row, column) in (0..3).flat_map(|row| (0..21).map(move |column| (row, column))) {
+                let wanted = there(column, row).then(|| patch(number([column, row])));
+                for y in 0..side {
+                    let start = (row as usize * side + y) * 21 * side + column as usize * side;
+                    let line = &pixels[start..start + side];
+                    let right =
+                        wanted.as_ref().map_or(line.iter().all(|&pixel| pixel == 0), |patch| {
+                            line == patch.row(level, y)
+                        });
+                    assert!(right, "size {level}, column {column}, row {row}, line {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_tiles_fit_the_graphics_chip() {
+        for tiles in 1..=TOGETHER {
+            let (places, length) = places(tiles);
+            let mut end = 0;
+            for (level, (start, line)) in places.into_iter().enumerate() {
+                assert!(start >= end && start.is_multiple_of(512) && line.is_multiple_of(256));
+                assert!(line >= tiles * (TILE >> level) * 4);
+                end = start + line * (TILE >> level);
+            }
+            assert!(end <= length && length as u64 <= PIECE);
+        }
+    }
 }

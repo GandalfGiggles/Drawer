@@ -283,7 +283,7 @@ impl Screen {
         let area =
             ScreenDescriptor { size_in_pixels: size, pixels_per_point: panels.pixels_per_point };
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.sheet.update(&mut encoder, news.patches);
+        self.sheet.update(&mut encoder, &news.patches);
         let shapes = &panels.shapes;
         let mut commands =
             self.panels.update_buffers(&self.device, &self.queue, &mut encoder, shapes, &area);
@@ -311,7 +311,11 @@ impl Screen {
         commands.push(encoder.finish());
         self.queue.submit(commands);
         if let (Target::Window { window, .. }, Some(surface)) = (&self.target, frame.surface) {
-            window.pre_present_notify();
+            // On a Mac this does nothing but wait for the thread of the window. Each frame would
+            // depend on it, and closing would never end: that thread waits for this one.
+            if cfg!(not(target_os = "macos")) {
+                window.pre_present_notify();
+            }
             self.queue.present(surface);
         }
         for id in news.textures.iter().flat_map(|delta| &delta.free) {
@@ -342,9 +346,19 @@ impl Screen {
         let News { started, lift, selection, patches, .. } = news;
         self.start_news(started, lift, selection);
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.sheet.update(&mut encoder, patches);
+        self.sheet.update(&mut encoder, &patches);
         self.queue.submit([encoder.finish()]);
         self.wait();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_and_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawing_texture(&self) -> wgpu::Texture {
+        self.sheet.drawing_texture()
     }
 
     /// Waits until the graphics chip is done.
