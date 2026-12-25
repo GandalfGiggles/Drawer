@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use render::PanelPicture;
 
+use crate::colors::Colors;
 use crate::maker::Maker;
 use crate::panels::{self, Facts};
 use crate::shared::{Rung, Shared, Tool, lock};
@@ -57,10 +58,10 @@ fn work(
     mut input: egui::RawInput,
 ) {
     let begun = Instant::now();
-    let mut maker = Maker::default();
+    let mut memory = (Maker::default(), Colors::default());
     loop {
         let now = Instant::now();
-        let repaint = run(shared, tell, context, &mut maker, input.take(), begun);
+        let repaint = run(shared, tell, context, &mut memory, input.take(), begun);
         input.time = None;
         // Until something happens, or it is time to go on with an animation.
         let event = match now.checked_add(repaint) {
@@ -90,7 +91,7 @@ fn run(
     shared: &Shared,
     tell: &Tell,
     context: &egui::Context,
-    maker: &mut Maker,
+    (maker, colors): &mut (Maker, Colors),
     mut input: egui::RawInput,
     begun: Instant,
 ) -> Duration {
@@ -120,7 +121,7 @@ fn run(
     let output = context.run_ui(input, |ui| {
         settings = before;
         actions.clear();
-        panels::show(ui, &mut settings, maker, &mut actions, &facts);
+        panels::show(ui, &mut settings, maker, colors, &mut actions, &facts);
         free = ui.available_rect_before_wrap();
     });
 
@@ -141,8 +142,12 @@ fn run(
         }
         now.maker ^= settings.maker != before.maker;
         now.layers ^= settings.layers != before.layers;
+        now.colors ^= settings.colors != before.colors;
         if settings.alike != before.alike {
             now.alike = settings.alike;
+        }
+        if settings.edge != before.edge {
+            now.edge = settings.edge;
         }
         if settings.adjust != before.adjust && now.tool == Tool::Adjust {
             now.adjust = settings.adjust;

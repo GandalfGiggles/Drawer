@@ -24,7 +24,7 @@ pub struct Motion {
 
 impl Motion {
     pub fn new() -> Self {
-        let view = View { middle: [0.0; 2], zoom: 1.0, angle: 0.0 };
+        let view = View { middle: [0.0; 2], zoom: 1.0, angle: 0.0, mirrored: false };
         Self { now: view, goal: view, hold: None, last: None }
     }
 
@@ -43,12 +43,27 @@ impl Motion {
         (self.hold, self.last) = (None, None);
     }
 
+    /// Exchanges left and right around a place of the window, at once. What is still on its way
+    /// goes on.
+    pub fn mirror(&mut self, around: [f64; 2], window: [f64; 2]) {
+        if !self.is_moving() {
+            return self.jump(self.now.in_mirror(around, window), window);
+        }
+        for view in [&mut self.now, &mut self.goal] {
+            *view = view.in_mirror(around, window);
+        }
+        if let Some((_, place)) = &mut self.hold {
+            place[0] = 2.0 * around[0] - place[0];
+        }
+    }
+
     /// Stays where it is now, such as when a stroke begins.
     pub fn stop(&mut self) {
         self.goal = self.now;
         (self.hold, self.last) = (None, None);
     }
 
+    /// Both have to be in a mirror, or none of them.
     pub fn glide(&mut self, view: View, now: Instant) {
         // The shorter way around.
         let turns = ((view.angle - self.now.angle) / std::f64::consts::TAU).round();
@@ -166,13 +181,13 @@ impl Motion {
 
 /// The view that shows a whole drawing, straight, in a part of the window: left, top, right and
 /// bottom.
-pub fn fit(size: [u32; 2], region: [f64; 4], window: [f64; 2]) -> View {
+pub fn fit(size: [u32; 2], region: [f64; 4], window: [f64; 2], mirrored: bool) -> View {
     let size = size.map(f64::from);
     let [left, top, right, bottom] = region;
     let zoom = ((right - left) / size[0]).min((bottom - top) / size[1]) * FIT;
     let zoom = zoom.clamp(LEAST_ZOOM, MOST_ZOOM);
     let middle = size.map(|side| side / 2.0);
-    let view = View { middle, zoom, angle: 0.0 };
+    let view = View { middle, zoom, angle: 0.0, mirrored };
     view.holding(middle, [(left + right) / 2.0, (top + bottom) / 2.0], window)
 }
 
@@ -215,7 +230,7 @@ mod tests {
         let mut motion = Motion::new();
         motion.turn_by(6.0, [0.0; 2], WINDOW, start);
         run(&mut motion, start);
-        motion.glide(fit([4000, 3000], region, WINDOW), start);
+        motion.glide(fit([4000, 3000], region, WINDOW, false), start);
         let frames = run(&mut motion, start);
         assert!((10..100).contains(&frames), "{frames}");
         let view = motion.view();
@@ -304,6 +319,38 @@ mod tests {
         let view = motion.view();
         assert_eq!((view.angle, view.zoom), (0.0, 1.5));
         assert!(close(view.to_window(under, WINDOW), [240.0, 500.0]));
+    }
+
+    #[test]
+    fn in_a_mirror_everything_goes_on_the_other_way_round() {
+        let start = Instant::now();
+        let (around, place) = ([400.0, 300.0], [900.0, 100.0]);
+        let mut plain = Motion::new();
+        plain.zoom_by(3.0, place, WINDOW, start);
+        plain.turn_by(0.5, place, WINDOW, start);
+        plain.advance(start + Duration::from_millis(20), WINDOW);
+        let mut other = Motion { hold: plain.hold, ..plain };
+        other.mirror(around, WINDOW);
+        let flipped = |[x, y]: [f64; 2]| [2.0 * around[0] - x, y];
+        for i in 0..200 {
+            let now = start + Duration::from_millis(20 + 6 * i);
+            plain.advance(now, WINDOW);
+            other.advance(now, WINDOW);
+            for corner in [[0.0, 0.0], [400.0, 0.0], [70.0, 300.0]] {
+                let there = plain.view().to_window(corner, WINDOW);
+                assert!(close(other.view().to_window(corner, WINDOW), flipped(there)));
+            }
+        }
+        assert!(!other.is_moving() && other.view().mirrored);
+        // Turning goes the same way for the eye.
+        plain.twist(0.2, place, WINDOW);
+        other.twist(-0.2, flipped(place), WINDOW);
+        let there = plain.view().to_window([5.0, 6.0], WINDOW);
+        assert!(close(other.view().to_window([5.0, 6.0], WINDOW), flipped(there)));
+        // And the whole drawing still fits.
+        let view = fit([4000, 3000], [0.0, 40.0, 1000.0, 770.0], WINDOW, true);
+        let [x, _] = view.to_window([0.0, 0.0], WINDOW);
+        assert!(x > 900.0 && x <= 1000.0, "{x}");
     }
 
     #[test]

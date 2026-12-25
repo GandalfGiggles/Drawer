@@ -74,13 +74,22 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
             ("u", false, false) => Some(Action::Use(Tool::Adjust)),
             ("i", false, true) => Some(Action::Resize),
             ("t", false, false) => Some(Action::Use(Tool::Move)),
+            ("c", false, false) => Some(Action::Copy),
+            ("c", true, false) => Some(Action::CopyAsSeen),
+            ("x", false, false) => Some(Action::Cut),
+            ("v", false, false) => Some(Action::Paste),
             _ => None,
         };
     }
     if alt {
         return None;
     }
+    let far = if shift { 10 } else { 1 };
+    if let Some(by) = arrow(key, far).filter(|_| !modifiers.control_key()) {
+        return Some(Action::Nudge(by));
+    }
     match key {
+        Key::Named(NamedKey::Tab) if modifiers.is_empty() => return Some(Action::Alone),
         Key::Named(NamedKey::Enter) => return Some(Action::PutDown),
         Key::Named(NamedKey::Escape) => return Some(Action::PutBack),
         Key::Named(NamedKey::Delete) => return Some(Action::Edit(Edit::Clear)),
@@ -101,23 +110,37 @@ pub fn action(key: &Key, code: Option<KeyCode>, modifiers: ModifiersState) -> Op
         ("e", _) => Some(Action::Eraser),
         ("b", _) => Some(Action::Brush),
         ("i", _) => Some(Action::Pick),
+        ("x", _) => Some(Action::ColorBefore),
         ("g", _) => Some(Action::Use(Tool::Fill)),
         ("m", _) => Some(Action::Use(Tool::Box)),
         ("l", _) => Some(Action::Use(Tool::Lasso)),
         ("w", _) => Some(Action::Use(Tool::Wand)),
         ("c", _) => Some(Action::Use(Tool::Crop)),
         ("v", _) => Some(Action::Use(Tool::Move)),
+        ("h", _) => Some(Action::Mirror),
         ("[", _) | (_, Some(KeyCode::BracketLeft)) => Some(Action::Smaller),
         ("]", _) | (_, Some(KeyCode::BracketRight)) => Some(Action::Bigger),
         _ => None,
     }
 }
 
+/// So far to the side that the key says.
+fn arrow(key: &Key, far: i32) -> Option<[i32; 2]> {
+    match key {
+        Key::Named(NamedKey::ArrowLeft) => Some([-far, 0]),
+        Key::Named(NamedKey::ArrowRight) => Some([far, 0]),
+        Key::Named(NamedKey::ArrowUp) => Some([0, -far]),
+        Key::Named(NamedKey::ArrowDown) => Some([0, far]),
+        _ => None,
+    }
+}
+
 /// Whether the key is meant for the field that somebody writes into, and not for the drawing.
 pub fn for_field(action: &Action, command: bool) -> bool {
+    use Action::{Copy, Cut, Paste, Redo, Undo};
     // Every Mac selects the text with it.
     let all = cfg!(target_os = "macos") && matches!(action, Action::Edit(Edit::SelectAll));
-    !command || all || matches!(action, Action::Undo | Action::Redo)
+    !command || all || matches!(action, Undo | Redo | Copy | Cut | Paste)
 }
 
 #[cfg(test)]
@@ -133,7 +156,9 @@ mod tests {
         // Letters write, but with the command key they are for the drawing.
         assert!(for_field(&Action::Eraser, false));
         assert!(!for_field(&Action::Save, true));
-        assert!(for_field(&Action::Undo, true) && for_field(&Action::Redo, true));
+        for action in [Action::Undo, Action::Redo, Action::Copy, Action::Cut, Action::Paste] {
+            assert!(for_field(&action, true), "{action:?}");
+        }
         let all = for_field(&Action::Edit(Edit::SelectAll), true);
         assert_eq!(all, cfg!(target_os = "macos"));
     }
@@ -193,12 +218,26 @@ mod tests {
         assert_eq!(press("i", ModifiersState::empty()), Some(Action::Pick));
         assert_eq!(press("g", ModifiersState::empty()), Some(Action::Use(Tool::Fill)));
         assert_eq!(press("c", ModifiersState::empty()), Some(Action::Use(Tool::Crop)));
-        assert_eq!(press("c", command), None);
+        assert_eq!(press("c", command), Some(Action::Copy));
+        assert_eq!(press("C", command | shift), Some(Action::CopyAsSeen));
+        assert_eq!(press("x", command), Some(Action::Cut));
+        assert_eq!(press("x", ModifiersState::empty()), Some(Action::ColorBefore));
+        assert_eq!(press("v", command), Some(Action::Paste));
+        assert_eq!(press("v", ModifiersState::empty()), Some(Action::Use(Tool::Move)));
+        assert_eq!(press("h", ModifiersState::empty()), Some(Action::Mirror));
         assert_eq!(press("u", command), Some(Action::Use(Tool::Adjust)));
         assert_eq!(press("i", command | alt), Some(Action::Resize));
         assert_eq!(press("O", command | shift), Some(Action::Place));
         assert_eq!(press("e", command), Some(Action::ExportAgain));
         assert_eq!(press("N", command | shift), Some(Action::Edit(Edit::NewLayer)));
+        let tab = |modifiers| action(&Key::Named(NamedKey::Tab), None, modifiers);
+        assert_eq!(tab(ModifiersState::empty()), Some(Action::Alone));
+        // These go from one program or window to the next.
+        assert_eq!([ModifiersState::CONTROL, shift, alt, command].map(tab), [const { None }; 4]);
+        let left = |modifiers| action(&Key::Named(NamedKey::ArrowLeft), None, modifiers);
+        assert_eq!(left(ModifiersState::empty()), Some(Action::Nudge([-1, 0])));
+        assert_eq!(left(shift), Some(Action::Nudge([-10, 0])));
+        assert_eq!([ModifiersState::CONTROL, alt, command].map(left), [const { None }; 3]);
         let delete = action(&Key::Named(NamedKey::Delete), None, ModifiersState::empty());
         assert_eq!(delete, Some(Action::Edit(Edit::Clear)));
         let backspace = Key::Named(NamedKey::Backspace);

@@ -143,8 +143,8 @@ impl Show {
     /// After the window or the panels changed.
     pub fn refit(&mut self) {
         if self.fitted {
-            let view = crate::motion::fit(self.size, self.region, self.window());
-            let window = self.window();
+            let (window, mirrored) = (self.window(), self.motion.view().mirrored);
+            let view = crate::motion::fit(self.size, self.region, window, mirrored);
             self.motion.jump(view, window);
         }
     }
@@ -225,8 +225,18 @@ pub struct Settings {
     pub maker: bool,
     /// The panel with the layers is open.
     pub layers: bool,
+    /// The panel with the color is open.
+    pub colors: bool,
+    /// All bars and panels are gone, and only the drawing is seen.
+    pub alone: bool,
+    /// The last colors that were used, the newest first.
+    pub recent: [Option<[u8; 3]>; RECENT],
+    /// The color that was used last, and the one before it.
+    pub last_two: [Option<[u8; 3]>; 2],
     /// For filling, and for selecting by color.
     pub alike: Alike,
+    /// By how many pixels the edge of a selection changes.
+    pub edge: usize,
     /// What `Tool::Adjust` does.
     pub adjust: Adjust,
     pub frame_rate: FrameRate,
@@ -243,6 +253,9 @@ pub struct Settings {
 /// How far the hand can move in a click, in points.
 const SHAKE: f64 = 4.0;
 
+/// So many of the last colors are kept, in two rows.
+pub const RECENT: usize = 14;
+
 pub const SMALLEST_BRUSH: f32 = 1.0;
 pub const BIGGEST_BRUSH: f32 = 2000.0;
 
@@ -258,7 +271,12 @@ impl Default for Settings {
             own: 0,
             maker: false,
             layers: true,
+            colors: true,
+            alone: false,
+            recent: [None; RECENT],
+            last_two: [None; 2],
             alike: Alike { tolerance: 0.15, all_layers: true },
+            edge: 4,
             adjust: Adjust::default(),
             frame_rate: FrameRate::MatchScreen,
             speed_pressure: false,
@@ -288,12 +306,36 @@ impl Settings {
             Brush { size: own.size, opacity: own.opacity, recipe: own.recipe, ..self.brush };
     }
 
+    /// Something is painted with this color. Returns whether that is news.
+    pub fn uses(&mut self, color: [u8; 3]) -> bool {
+        if self.last_two[0] != Some(color) {
+            self.last_two = [Some(color), self.last_two[0]];
+        }
+        let place = self.recent.iter().position(|&old| old == Some(color));
+        // In the first row it stays where the hand knows it. It moves up before it could be lost.
+        if place.is_some_and(|place| place < RECENT / 2) {
+            return false;
+        }
+        self.recent[..=place.unwrap_or(RECENT - 1)].rotate_right(1);
+        self.recent[0] = Some(color);
+        true
+    }
+
+    /// The color that was used before the one of now, so that two can take turns.
+    pub fn color_before(&self) -> Option<[u8; 3]> {
+        let used = self.last_two.iter().chain(&self.recent).flatten();
+        used.copied().find(|&color| color != self.brush.color)
+    }
+
     /// The brush that comes back after erasing.
     pub fn drawing_brush(mut self) -> Brush {
         self.choose(self.brush.kind, false);
         self.brush
     }
 }
+
+/// Where a line ended, and how big the drawing was then.
+pub type LineEnd = ([f64; 2], [u32; 2]);
 
 /// Facts for the panels.
 #[derive(Clone, Default)]
@@ -307,6 +349,8 @@ pub struct Status {
     pub layers: Vec<LayerInfo>,
     pub active_layer: u32,
     pub has_selection: bool,
+    /// Where the last line ended that is still there.
+    pub last_end: Option<LineEnd>,
     /// The number of the drawing's state, see `History::state`.
     pub state: u64,
     /// How many jobs that can change the drawing the painter has finished.

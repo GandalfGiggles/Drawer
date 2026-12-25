@@ -17,7 +17,7 @@ use render::{Lifted, Part};
 use crate::cropping;
 use crate::edit::{Edit, can_paint};
 use crate::platform;
-use crate::shared::{Rung, Shared, Tool, lock};
+use crate::shared::{LineEnd, Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
 
 /// Tiles that are made ready at a time after opening a drawing.
@@ -67,8 +67,8 @@ pub enum Job {
     Adjust(Option<Adjust>),
     /// Begins to crop: at the selection, if there is one.
     Crop,
-    /// The picture becomes a layer with this name.
-    Place(Box<Document>, String),
+    /// The picture becomes a layer, with this name and its middle at this place.
+    Place(Box<Document>, Option<String>, Option<[f64; 2]>),
     /// Another drawing.
     Start(Box<Document>),
     Copy(WithCopy),
@@ -105,6 +105,8 @@ pub fn start(
             waiting: Vec::new(),
             hand: None,
             series: None,
+            last_end: None,
+            ends: HashMap::new(),
             finished: 0,
         };
         painter.work(&jobs);
@@ -135,6 +137,9 @@ struct Painter {
     hand: Option<Instant>,
     /// What the last step was, if it can go on, and when.
     series: Option<((u8, u32), Instant)>,
+    /// Where the last line ended, now and in each state of the drawing that was there.
+    last_end: Option<LineEnd>,
+    ends: HashMap<u64, Option<LineEnd>>,
     finished: u64,
 }
 
@@ -201,7 +206,14 @@ impl Painter {
                     stroke.add(point);
                     self.hand = Some(at);
                 }
+                // A line that was refused leaves the end of the one before.
+                if self.stroke.is_some() {
+                    let size = [self.document.width(), self.document.height()];
+                    self.last_end = last.map(|point| ([point.x, point.y].map(f64::from), size));
+                }
                 self.finish();
+                // Also a line that changed nothing is where the hand was.
+                self.ends.insert(self.history.state(), self.last_end);
                 self.publish();
             }
             Job::Pick(place) => {
@@ -247,14 +259,16 @@ impl Painter {
                     self.shared.bell.ring(Rung::Once);
                 }
             }
-            Job::Place(picture, name) => self.step(None, |document| {
-                document.place(&picture, name);
+            Job::Place(picture, name, middle) => self.step(None, false, |document| {
+                document.place(&picture, name, middle);
                 Ok(())
             }),
             Job::Start(document) => {
                 (self.stroke, self.floating, self.series) = (None, None, None);
                 self.document = *document;
                 self.history = History::default();
+                self.last_end = None;
+                self.ends.clear();
                 self.around = Around::new(&self.document);
                 self.show_all(None);
                 self.publish();
@@ -303,18 +317,25 @@ impl Painter {
         let before = self.document.clone();
         what(self);
         self.series = None;
-        self.show_changes(&before);
+        self.show_changes(&before, true);
         self.publish();
     }
 
     fn edit(&mut self, edit: Edit) {
-        self.step(edit.series(), |document| edit.run(document));
+        if matches!(edit, Edit::Turn(_)) {
+            // The last line ends somewhere else now.
+            self.last_end = None;
+        }
+        // Half of it turned would look strange.
+        let whole = matches!(edit, Edit::Turn(_));
+        self.step(edit.series(), whole, |document| edit.run(document));
     }
 
-    /// Does something that can be undone.
+    /// Does something that can be undone. `whole`: it is only seen when all of it is ready.
     fn step(
         &mut self,
         series: Option<(u8, u32)>,
+        whole: bool,
         what: impl FnOnce(&mut Document) -> Result<(), &'static str> + Send,
     ) {
         self.finish();
@@ -334,18 +355,23 @@ impl Painter {
             }
             self.series = series.map(|series| (series, now));
         }
-        self.show_changes(&before);
+        self.show_changes(&before, whole);
         self.publish();
     }
 
-    fn show_changes(&mut self, before: &Document) {
+    fn show_changes(&mut self, before: &Document, whole: bool) {
         self.around = Around::new(&self.document);
         let size = [self.document.width(), self.document.height()];
         if size == [before.width(), before.height()] {
             let changed = look_changes(before, &self.document);
             self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+            if whole {
+                // The old picture stays until the new one is complete.
+                let mut fresh = lock(&self.shared.fresh);
+                fresh.floats = Some(self.floating.is_some());
+                fresh.more = !self.waiting.is_empty();
+            }
         } else {
-            // The old picture stays until the new one is complete.
             self.show_all(Some(false));
             let mut show = lock(&self.shared.show);
             (show.size, show.fitted) = (size, true);
@@ -459,7 +485,7 @@ impl Painter {
             let mut fresh = lock(&self.shared.fresh);
             (fresh.lift, fresh.floats, fresh.more) = (Some(None), Some(false), true);
             drop(fresh);
-            self.show_changes(&before);
+            self.show_changes(&before, false);
         }
         self.publish();
     }
@@ -528,6 +554,8 @@ impl Painter {
     /// After each job that can change the drawing: tells the others what can be done now.
     fn publish(&mut self) {
         self.finished += 1;
+        // Undo also takes back where the last line ended.
+        self.last_end = *self.ends.entry(self.history.state()).or_insert(self.last_end);
         self.show_status();
         (self.tell)(Message::Changed);
     }
@@ -538,6 +566,7 @@ impl Painter {
         status.layers = document.layers.iter().map(|layer| layer.info.clone()).collect();
         status.active_layer = document.active_layer().info.id;
         status.has_selection = document.selection.is_some();
+        status.last_end = self.last_end;
         status.can_undo = self.history.can_undo();
         status.can_redo = self.history.can_redo();
         status.state = self.history.state();

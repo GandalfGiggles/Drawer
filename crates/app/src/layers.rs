@@ -7,7 +7,7 @@ use crate::edit::Edit;
 use crate::shared::Status;
 use crate::studio::Action;
 
-const WIDE: f32 = 196.0;
+pub const WIDE: f32 = 196.0;
 
 pub fn show(ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     ui.set_width(WIDE);

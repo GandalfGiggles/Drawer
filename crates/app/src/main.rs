@@ -1,6 +1,9 @@
 // No black console window behind the finished app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod clipboard;
+mod colors;
 mod crew;
 mod cropping;
 mod demo;

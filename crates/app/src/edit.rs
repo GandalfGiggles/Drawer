@@ -1,7 +1,7 @@
 //! What the user does to a drawing, apart from strokes. All of it can be undone.
 
 use brush::{clear, fill};
-use canvas::{Alike, Blend, Document, Join, LayerInfo, Mask, TILE, flood};
+use canvas::{Alike, Blend, Document, Edge, Join, LayerInfo, Mask, TILE, Turn, flood};
 
 use crate::cropping::Frame;
 
@@ -45,13 +45,19 @@ pub enum Edit {
         alike: Alike,
         join: Join,
     },
+    /// What is on the active layer.
+    SelectPainted,
     SelectAll,
     SelectNothing,
     InvertSelection,
+    /// Another edge for the selection.
+    Edge(Edge),
     /// Only this part stays.
     Crop(Frame),
     /// Everything gets bigger or smaller.
     Resize([u32; 2]),
+    /// Everything is turned or flipped.
+    Turn(Turn),
 }
 
 /// More than that for all layers together is too much for most computers.
@@ -127,13 +133,26 @@ impl Edit {
                 document.selection = old;
                 select(document, new.unwrap_or_else(|| Mask::nothing(width, height)), join);
             }
+            Self::SelectPainted => {
+                let new = Mask::painted(width, height, &document.active_layer().tiles);
+                // Nobody would see where it is.
+                let seen = new.has_outline();
+                seen.then_some(()).ok_or("There is nothing on this layer, or it is too faint")?;
+                document.selection = Some(new.into());
+            }
             Self::SelectAll => document.selection = Some(Mask::everything(width, height).into()),
             Self::SelectNothing => document.selection = None,
             Self::InvertSelection => {
                 let new = selection.ok_or("Nothing is selected")?.inverted();
                 document.selection = (!new.is_empty()).then(|| new.into());
             }
+            Self::Edge(edge) => {
+                let new = selection.ok_or("Nothing is selected")?.with_edge(edge);
+                new.has_outline().then_some(()).ok_or("Nothing would be left of the selection")?;
+                document.selection = Some(new.into());
+            }
             Self::Crop(frame) => *document = document.cropped(frame),
+            Self::Turn(turn) => *document = document.turned(turn),
             Self::Resize(size) if size == [width, height] => {}
             Self::Resize([wide, high]) => {
                 let tiles: usize = document.layers.iter().map(|l| l.tiles.filled().count()).sum();

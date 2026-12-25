@@ -3,14 +3,16 @@
 use std::sync::LazyLock;
 
 use brush::Kind;
-use canvas::Adjust;
+use canvas::{Adjust, Edge, Turn};
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
-    Button, ComboBox, DragValue, Key, Label, Modal, PopupCloseBehavior, Response, RichText,
-    ScrollArea, Slider, TextStyle, Ui,
+    Button, Color32, ComboBox, DragValue, Key, Label, Modal, PopupCloseBehavior, Response,
+    RichText, ScrollArea, Slider, TextStyle, Ui,
 };
+use project::ExportAs;
 use render::{FrameRate, FrameStats};
 
+use crate::colors::{self, Colors};
 use crate::cropping::Frame;
 use crate::edit::Edit;
 use crate::keys::{ALT, COMMAND, ENTER};
@@ -41,9 +43,11 @@ const UPRIGHT: bool = cfg!(target_os = "macos");
 const VIEW_HELP: &str = if cfg!(target_os = "macos") {
     "Zoom: pinch, wheel, or Cmd and two fingers\n\
      Turn: turn two fingers, Shift+wheel, or R and drag\n\
-     Move: two fingers, or Space and drag"
+     Move: two fingers, or Space and drag\n\
+     Only the drawing, without bars: Tab"
 } else {
-    "Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag"
+    "Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag\n\
+     Only the drawing, without bars: Tab"
 };
 
 pub struct Facts {
@@ -52,6 +56,8 @@ pub struct Facts {
     pub screen_hz: Option<f64>,
     pub zoom: f64,
     pub angle: f64,
+    /// Left and right are exchanged.
+    pub mirrored: bool,
     pub size: [u32; 2],
     /// What stays when it is cropped.
     pub crop: Option<Frame>,
@@ -75,6 +81,7 @@ impl Facts {
             screen_hz: show.screen_hz,
             zoom: view.zoom,
             angle: view.angle,
+            mirrored: view.mirrored,
             size: show.size,
             crop: show.crop,
             over_canvas,
@@ -86,10 +93,55 @@ impl Facts {
     }
 }
 
+/// The color and the layers need more than this. Below it they scroll together.
+const LOW: f32 = 440.0;
+
 pub fn show(
     ui: &mut Ui,
     settings: &mut Settings,
     maker: &mut Maker,
+    colors: &mut Colors,
+    actions: &mut Vec<Action>,
+    facts: &Facts,
+) {
+    if settings.alone {
+        alone(ui, settings, actions, facts);
+    } else {
+        bars(ui, settings, maker, colors, actions, facts);
+    }
+    if let Some(question) = &facts.status.question {
+        ask(ui, question, actions);
+    } else if facts.moving {
+        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if facts.over_canvas && !egui::Popup::is_any_open(ui) {
+        ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+}
+
+/// Only the drawing is seen. But some tools can't be used without their row, and a note is there
+/// to be read.
+fn alone(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+    if settings.tool.has_end() {
+        egui::Panel::top("tools").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| about_tool(ui, settings, actions, facts));
+        });
+    }
+    if let Some((text, left)) = note(facts) {
+        // Each text has an area of its own: egui keeps the width of what an area showed last,
+        // and a longer note would be squeezed into that.
+        let area = egui::Area::new(egui::Id::unique(("note", text))).interactable(false);
+        area.anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0)).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| ui.strong(text));
+        });
+        ui.request_repaint_after(left);
+    }
+}
+
+fn bars(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    maker: &mut Maker,
+    colors: &mut Colors,
     actions: &mut Vec<Action>,
     facts: &Facts,
 ) {
@@ -106,9 +158,23 @@ pub fn show(
             ui.horizontal(all)
         };
     });
-    if settings.layers {
+    if settings.colors || settings.layers {
         egui::Panel::right("layers").resizable(false).show(ui, |ui| {
-            layers::show(ui, &facts.status, actions);
+            let low = settings.colors && settings.layers && ui.available_height() < LOW;
+            let mut both = |ui: &mut Ui| {
+                if settings.colors {
+                    ui.scope(|ui| colors::show(ui, settings, colors));
+                    ui.separator();
+                }
+                if settings.layers {
+                    layers::show(ui, &facts.status, actions);
+                }
+            };
+            if low {
+                egui::ScrollArea::vertical().id_salt("low").show(ui, both);
+            } else {
+                both(ui);
+            }
         });
     }
     if settings.maker {
@@ -118,16 +184,11 @@ pub fn show(
     } else {
         maker.close();
     }
-    if let Some(question) = &facts.status.question {
-        ask(ui, question, actions);
-    } else if facts.moving {
-        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if facts.over_canvas && !egui::Popup::is_any_open(ui) {
-        ui.set_cursor_icon(egui::CursorIcon::Crosshair);
-    }
 }
 
 fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+    // So all of them fit into one row on the screen of a small laptop.
+    ui.spacing_mut().item_spacing.x = 6.0;
     let mut button = |ui: &mut Ui, on: bool, text: &str, keys: &str, action: Action| {
         let help = format!("{COMMAND}+{keys}");
         if ui.add_enabled(on, Button::new(text)).on_hover_text(help).clicked() {
@@ -155,7 +216,11 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
             Kind::Own => "My brush",
         };
         let on = draws && brush.kind == kind && !brush.erases;
-        if ui.selectable_label(on, name).on_hover_text((number + 1).to_string()).clicked() {
+        let help = format!(
+            "{}\nShift and a click: a straight line from where the last one ended",
+            number + 1
+        );
+        if ui.selectable_label(on, name).on_hover_text(help).clicked() {
             picked = Some(Action::Choose(kind));
         }
     }
@@ -174,7 +239,12 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     {
         picked = Some(Action::Eraser);
     }
-    ui.color_edit_button_srgb(&mut settings.brush.color).on_hover_text("Color");
+    let [r, g, b] = settings.brush.color;
+    let swatch = Button::new("").fill(Color32::from_rgb(r, g, b));
+    let help = "The color. A click opens or closes its panel. X goes back to the one before.";
+    if ui.add(swatch.min_size(ui.spacing().interact_size)).on_hover_text(help).clicked() {
+        settings.colors ^= true;
+    }
     if ui
         .selectable_label(settings.picking || facts.picking, "Pick")
         .on_hover_text(format!(
@@ -197,7 +267,10 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
             picked = Some(Action::Use(tool));
         }
     }
-    MenuButton::new("Selection").ui(ui, |ui| selection(ui, actions, facts));
+    // The edge can be changed several times, so clicks don't close it.
+    let stays = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    let menu = MenuButton::new("Selection").config(stays);
+    menu.ui(ui, |ui| selection(ui, settings, actions, facts));
     MenuButton::new("Picture").ui(ui, |ui| picture(ui, actions));
     ui.separator();
     if ui.selectable_label(settings.layers, "Layers").clicked() {
@@ -206,21 +279,71 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     actions.extend(picked);
 }
 
-fn selection(ui: &mut Ui, actions: &mut Vec<Action>, facts: &Facts) {
-    let there = facts.status.has_selection;
-    let layer = if there { "it" } else { "the whole layer" };
-    let clear = if there { "Clear what is in it" } else { "Clear the layer" };
-    for (on, text, keys, action) in [
-        (true, "Select all", format!("{COMMAND}+A"), Action::Edit(Edit::SelectAll)),
-        (there, "Select nothing", format!("{COMMAND}+D"), Action::Edit(Edit::SelectNothing)),
-        (there, "Turn around", format!("{COMMAND}+Shift+I"), Action::Edit(Edit::InvertSelection)),
-        (true, &format!("Fill {layer}"), String::new(), Action::FillSelection),
-        (true, clear, "Delete".to_owned(), Action::Edit(Edit::Clear)),
+fn selection(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+    let before = actions.len();
+    for (text, help, keys, action) in [
+        ("Copy", "What is selected on the layer, or all of it", "C", Action::Copy),
+        ("Copy as seen", "With all layers and the paper", "Shift+C", Action::CopyAsSeen),
+        ("Cut", "Copies it and takes it away", "X", Action::Cut),
+        ("Paste", "As a new layer", "V", Action::Paste),
     ] {
-        if ui.add_enabled(on, Button::new(text).shortcut_text(keys)).clicked() {
+        let button = Button::new(text).shortcut_text(format!("{COMMAND}+{keys}"));
+        if ui.add(button).on_hover_text(help).clicked() {
             actions.push(action);
         }
     }
+    ui.separator();
+    let there = facts.status.has_selection;
+    let layer = if there { "it" } else { "the whole layer" };
+    let clear = if there { "Clear what is in it" } else { "Clear the layer" };
+    for (on, text, help, keys, action) in [
+        (true, "Select all", "", format!("{COMMAND}+A"), Action::Edit(Edit::SelectAll)),
+        (
+            true,
+            "Select what is painted",
+            "Everything on this layer. Then a brush stays inside of its shape, on any layer.",
+            String::new(),
+            Action::Edit(Edit::SelectPainted),
+        ),
+        (there, "Select nothing", "", format!("{COMMAND}+D"), Action::Edit(Edit::SelectNothing)),
+        (
+            there,
+            "Turn around",
+            "What was not selected, and only that",
+            format!("{COMMAND}+Shift+I"),
+            Action::Edit(Edit::InvertSelection),
+        ),
+        (true, &format!("Fill {layer}"), "", String::new(), Action::FillSelection),
+        (true, clear, "", "Delete".to_owned(), Action::Edit(Edit::Clear)),
+    ] {
+        let button = ui.add_enabled(on, Button::new(text).shortcut_text(keys));
+        if !help.is_empty() {
+            button.clone().on_hover_text(help);
+        }
+        if button.clicked() {
+            actions.push(action);
+        }
+    }
+    if actions.len() > before {
+        ui.close();
+    }
+    ui.separator();
+    ui.add_enabled_ui(there, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Edge");
+            let by = DragValue::new(&mut settings.edge).range(1..=100).suffix(" px");
+            ui.add(by).on_hover_text("By how much: drag, or click to type");
+            for (text, help, edge) in [
+                ("Bigger", "Moves the edge out", Edge::Bigger as fn(usize) -> Edge),
+                ("Smaller", "Moves the edge in", Edge::Smaller),
+                ("Softer", "Makes a slope of the edge, so what is painted fades", Edge::Softer),
+            ] {
+                if ui.button(text).on_hover_text(help).clicked() {
+                    actions.push(Action::Edit(Edit::Edge(edge(settings.edge))));
+                }
+            }
+        });
+    });
 }
 
 fn picture(ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -242,6 +365,24 @@ fn picture(ui: &mut Ui, actions: &mut Vec<Action>) {
             "Makes the whole drawing bigger or smaller, with all layers",
             format!("{COMMAND}+{ALT}+I"),
             Action::Resize,
+        ),
+        (
+            "Turn left",
+            "The whole drawing, with all layers",
+            String::new(),
+            Action::Edit(Edit::Turn(Turn::Left)),
+        ),
+        (
+            "Turn right",
+            "The whole drawing, with all layers",
+            String::new(),
+            Action::Edit(Edit::Turn(Turn::Right)),
+        ),
+        (
+            "Flip sideways",
+            "The whole drawing, with all layers. To see it in a mirror only for a moment, press H.",
+            String::new(),
+            Action::Edit(Edit::Turn(Turn::Over)),
         ),
         (
             "Add a picture",
@@ -326,7 +467,8 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
                 }
             }
             ui.label("Drag inside to move, a handle to scale, outside to turn.").on_hover_text(
-                "With Shift, corners change the shape too, and it turns in steps of 15\u{b0}.",
+                "With Shift, corners change the shape too, and it turns in steps of 15\u{b0}.\n\
+                 Arrow keys move it by one pixel, with Shift by ten.",
             );
         }
         Tool::Adjust => {
@@ -349,6 +491,11 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
     };
     button(ui, "Fit", "0", Action::Fit);
     button(ui, "100%", "1", Action::FullSize);
+    let help = "H. Shows everything as in a mirror, where mistakes are easy to see. The drawing \
+                itself stays as it is.";
+    if ui.selectable_label(facts.mirrored, "Mirror").on_hover_text(help).clicked() {
+        actions.push(Action::Mirror);
+    }
     together(ui, format!("{}   {:.0}\u{b0}", percent(facts.zoom), degrees(facts.angle)))
         .on_hover_text(VIEW_HELP);
 }
@@ -420,11 +567,15 @@ fn percent(zoom: f64) -> String {
     if percent < 10.0 { format!("{percent:.1}%") } else { format!("{percent:.0}%") }
 }
 
+/// What the user should know right now, and for how much longer.
+fn note(facts: &Facts) -> Option<(&str, std::time::Duration)> {
+    let note = facts.status.note.as_ref()?;
+    let left = note.until.saturating_duration_since(std::time::Instant::now());
+    (!left.is_zero()).then_some((&note.text, left))
+}
+
 fn status(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
-    let note = facts.status.note.as_ref().and_then(|note| {
-        let left = note.until.saturating_duration_since(std::time::Instant::now());
-        (!left.is_zero()).then_some((&note.text, left))
-    });
+    let note = note(facts);
     // Always as wide, so nothing beside it jumps.
     if let Some((text, _)) = note.filter(|_| UPRIGHT) {
         ui.strong(RichText::new(as_wide_as_the_meter(text)).monospace());
@@ -560,11 +711,12 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 buttons(ui, &[("Resize", Answer::Resize(size)), ("Cancel", Answer::Cancel)]);
             }
             Question::Export => {
-                ui.heading("Export a PNG picture");
-                ui.label("What should be where nothing is drawn?");
+                ui.heading("Export a picture");
+                ui.label("A PNG keeps every pixel. A JPEG is smaller, for sending it.");
                 let all = [
-                    ("The paper", Answer::Export { paper: true }),
-                    ("Nothing (see-through)", Answer::Export { paper: false }),
+                    ("PNG with the paper", Answer::Export(ExportAs::Paper)),
+                    ("PNG, see-through", Answer::Export(ExportAs::SeeThrough)),
+                    ("JPEG", Answer::Export(ExportAs::Small)),
                     ("Cancel", Answer::Cancel),
                 ];
                 buttons(ui, &all);
@@ -649,7 +801,7 @@ mod tests {
     use canvas::{Blend, LayerInfo};
 
     use super::*;
-    use crate::shared::Note;
+    use crate::shared::{Note, RECENT};
 
     fn some_stats(fps: f64, slowest_ms: f64, work_ms: f64, lag_ms: Option<f64>) -> FrameStats {
         FrameStats { fps, slowest_ms, work_ms, brush_ms: work_ms, lag_ms }
@@ -680,13 +832,17 @@ mod tests {
         context: egui::Context,
         settings: Settings,
         maker: Maker,
+        colors: Colors,
         shelf: Vec<OwnBrush>,
         actions: Vec<Action>,
         question: Option<Question>,
         layers: Vec<LayerInfo>,
         note: Option<Note>,
         width: f32,
+        height: f32,
         time: f64,
+        /// Where the square and the bar with the hues are.
+        meshes: Vec<egui::Rect>,
     }
 
     impl Bar {
@@ -695,6 +851,7 @@ mod tests {
                 context: egui::Context::default(),
                 settings: Settings::default(),
                 maker: Maker::default(),
+                colors: Colors::default(),
                 shelf: Vec::new(),
                 actions: Vec::new(),
                 question: None,
@@ -703,14 +860,16 @@ mod tests {
                     .to_vec(),
                 note: None,
                 width: 1280.0,
+                height: 800.0,
                 time: 0.0,
+                meshes: Vec::new(),
             }
         }
 
         /// Returns every text and where it is.
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
             self.time += 0.006;
-            let size = egui::vec2(self.width, 800.0);
+            let size = egui::vec2(self.width, self.height);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 time: Some(self.time),
@@ -732,12 +891,17 @@ mod tests {
             let mut actions = Vec::new();
             let output = self.context.run_ui(input, |ui| {
                 actions.clear();
-                show(ui, &mut self.settings, &mut self.maker, &mut actions, &facts);
+                let Self { settings, maker, colors, .. } = self;
+                show(ui, settings, maker, colors, &mut actions, &facts);
             });
             self.actions.extend(actions);
             let mut texts = Vec::new();
+            self.meshes.clear();
             for shape in output.shapes {
                 texts_in(&shape.shape, &mut texts);
+                if let egui::Shape::Mesh(mesh) = &shape.shape {
+                    self.meshes.push(mesh.calc_bounds());
+                }
             }
             texts
         }
@@ -746,20 +910,34 @@ mod tests {
             (0..12).map(|_| self.frame(Vec::new())).last().unwrap()
         }
 
+        fn drag(&mut self, places: &[egui::Pos2]) {
+            for (i, &pos) in places.iter().enumerate() {
+                self.frame(vec![egui::Event::PointerMoved(pos)]);
+                if i == 0 {
+                    self.frame(vec![button(pos, true)]);
+                }
+            }
+            self.frame(vec![button(*places.last().unwrap(), false)]);
+            self.rest();
+        }
+
         fn click(&mut self, text: &str) {
             let texts = self.rest();
             let place = texts.iter().find(|(there, _)| there == text);
             let pos = place.unwrap_or_else(|| panic!("no {text} in {texts:?}")).1.center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+            for event in [egui::Event::PointerMoved(pos), button(pos, true), button(pos, false)] {
                 self.frame(vec![event]);
                 self.rest();
             }
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         }
     }
 
@@ -791,6 +969,214 @@ mod tests {
             Action::About,
         ];
         assert_eq!(bar.actions, wanted);
+    }
+
+    #[test]
+    fn what_is_pasted_or_typed_after_a_click_takes_the_place_of_the_number() {
+        let pasted = ["#ff8800", "   #ff8800 "].map(|text| egui::Event::Paste(text.into()));
+        for event in pasted.into_iter().chain([egui::Event::Text("f80".into())]) {
+            let mut bar = Bar::new();
+            bar.settings.brush.color = [200, 30, 40];
+            bar.click("c81e28");
+            bar.frame(vec![event]);
+            bar.rest();
+            assert_eq!(bar.settings.brush.color, [255, 136, 0]);
+        }
+    }
+
+    #[test]
+    fn a_color_can_be_chosen_in_every_way() {
+        let mut bar = Bar::new();
+        bar.rest();
+        let [square, hues] = bar.meshes[..] else { panic!("{:?}", bar.meshes) };
+        let at = |place: egui::Rect, x, y| place.lerp_inside(egui::vec2(x, y));
+        // A third of the way is green, and the corner at the top right is the pure color. It
+        // counts too if the hand leaves the square.
+        bar.drag(&[at(hues, 0.9, 0.5), at(hues, 1.0 / 3.0, 0.5)]);
+        bar.drag(&[at(square, 0.4, 0.4), at(square, 1.4, -0.3)]);
+        assert_eq!(bar.settings.brush.color, [0, 255, 0]);
+        bar.drag(&[at(square, 0.5, 0.5)]);
+        let [r, g, b] = bar.settings.brush.color;
+        assert!(r == b && r.abs_diff(64) < 3 && g.abs_diff(128) < 3, "{r} {g} {b}");
+        // Black forgets nothing.
+        bar.drag(&[at(square, 0.5, 0.5), at(square, 0.5, 1.0)]);
+        assert_eq!(bar.settings.brush.color, [0; 3]);
+        bar.drag(&[at(square, 0.5, 1.0), at(square, 0.5, 0.0)]);
+        let [r, g, b] = bar.settings.brush.color;
+        assert!(r == b && r.abs_diff(128) < 3 && g == 255, "{r} {g} {b}");
+
+        // By its number. What is there is replaced.
+        let select_all = egui::Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        bar.click(&colors::number(bar.settings.brush.color));
+        bar.frame(vec![select_all.clone()]);
+        // It counts at once, so whoever draws now does it in this color.
+        for (text, color) in [
+            ("f8", bar.settings.brush.color),
+            ("0", [255, 136, 0]),
+            ("0", [255, 136, 0]),
+            ("1", [255, 136, 0]),
+            ("7", [248, 0, 23]),
+        ] {
+            bar.frame(vec![egui::Event::Text(text.into())]);
+            assert_eq!(bar.settings.brush.color, color, "{text}");
+        }
+        bar.frame(vec![select_all.clone()]);
+        bar.frame(vec![egui::Event::Text("#C81E28".into())]);
+        assert_eq!(bar.settings.brush.color, [200, 30, 40]);
+        // Whoever chooses another way while the field is open means that one.
+        bar.drag(&[at(square, 0.5, 0.0)]);
+        let chosen = bar.settings.brush.color;
+        assert_ne!(chosen, [200, 30, 40]);
+        bar.click(&colors::number(chosen));
+        bar.settings.brush.color = [200, 30, 40];
+        bar.rest();
+        // Also with a tap that is so quick that the finger is up again in the same picture.
+        for (place, wanted) in [(at(square, 0.0, 0.0), [255; 3]), (at(square, 0.5, 1.0), [0; 3])] {
+            bar.click(&colors::number(bar.settings.brush.color));
+            bar.frame(vec![egui::Event::PointerMoved(place)]);
+            bar.frame(vec![button(place, true), button(place, false)]);
+            bar.rest();
+            assert_eq!(bar.settings.brush.color, wanted);
+        }
+        bar.settings.brush.color = [200, 30, 40];
+        bar.click("c81e28");
+
+        // Nonsense is forgotten when the writing ends.
+        bar.frame(vec![select_all]);
+        bar.frame(vec![egui::Event::Text("hello".into())]);
+        bar.drag(&[at(square, 0.5, -0.1)]);
+        assert!(bar.rest().iter().any(|(text, _)| text == "c81e28"));
+
+        // By one of the last ones.
+        for color in [[1, 2, 3], [4, 5, 6]] {
+            assert!(bar.settings.uses(color));
+        }
+        bar.drag(&[at(hues, 0.18, 3.4)]);
+        assert_eq!(bar.settings.brush.color, [1, 2, 3]);
+        bar.drag(&[at(hues, 0.05, 3.4)]);
+        assert_eq!(bar.settings.brush.color, [4, 5, 6]);
+        // Empty ones do nothing.
+        bar.drag(&[at(hues, 0.9, 3.4)]);
+        assert_eq!(bar.settings.brush.color, [4, 5, 6]);
+
+        // The layers stay when it is closed.
+        bar.settings.colors = false;
+        let texts = bar.rest();
+        assert!(bar.meshes.is_empty() && texts.iter().any(|(text, _)| text == "Merge down"));
+        bar.settings.layers = false;
+        assert!(!bar.rest().iter().any(|(text, _)| text == "Merge down"));
+    }
+
+    #[test]
+    fn in_a_low_window_the_layers_can_still_be_reached() {
+        for height in [400.0, 480.0, 560.0, 640.0] {
+            let mut bar = Bar { height, ..Bar::new() };
+            bar.rest();
+            let over = egui::pos2(bar.width - 40.0, height / 2.0);
+            bar.frame(vec![egui::Event::PointerMoved(over)]);
+            for _ in 0..30 {
+                bar.frame(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    source: egui::MouseWheelSource::Wheel,
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let texts = bar.rest();
+            let lowest = texts.iter().find(|(text, _)| text == "Paint").unwrap().1;
+            let status = texts.iter().find(|(text, _)| text == "About").unwrap().1;
+            assert!(lowest.bottom() <= status.top(), "{height}: {lowest} {status}");
+        }
+    }
+
+    #[test]
+    fn the_last_colors_are_kept_in_order() {
+        let mut settings = Settings::default();
+        let color = |i: usize| [i as u8, 0, 0];
+        assert!((0..RECENT).all(|i| settings.uses(color(i))));
+        let newest = std::array::from_fn(|i| Some(color(RECENT - 1 - i)));
+        assert_eq!(settings.recent, newest);
+        // In the first row nothing jumps around.
+        assert!(!settings.uses(color(RECENT - 1)) && !settings.uses(color(RECENT / 2)));
+        assert_eq!(settings.recent, newest);
+        // The oldest one is used again, so another one is lost next.
+        assert!(settings.uses(color(0)) && settings.uses([9, 9, 9]));
+        assert_eq!(settings.recent[..3], [Some([9; 3]), Some(color(0)), Some(color(RECENT - 1))]);
+        assert!(!settings.recent.contains(&Some(color(1))));
+    }
+
+    #[test]
+    fn without_bars_only_what_is_needed_is_there() {
+        let mut bar = Bar::new();
+        bar.settings.maker = true;
+        bar.settings.alone = true;
+        let texts =
+            |bar: &mut Bar| bar.rest().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_eq!(texts(&mut bar), [""; 0]);
+        bar.note = Some(Note::new("Saved"));
+        assert_eq!(texts(&mut bar), ["Saved"]);
+        bar.note = None;
+        for tool in [Tool::Move, Tool::Adjust, Tool::Crop] {
+            bar.settings.tool = tool;
+            let texts = texts(&mut bar);
+            let has = |part: &str| texts.iter().any(|text| text == part);
+            assert!(has("Done") && has("Cancel") && !has("New") && !has("Layers"), "{texts:?}");
+        }
+        bar.click("Cancel");
+        assert_eq!(bar.actions, [Action::PutBack]);
+        bar.settings.tool = Tool::Draw;
+        bar.question = Some(Question::Unsaved);
+        bar.click("Don't save");
+        assert_eq!(bar.actions[1..], [Action::Answer(Answer::DontSave)]);
+    }
+
+    #[test]
+    fn a_long_note_without_bars_is_not_squeezed_by_the_short_one_before_it() {
+        let mut bar = Bar::new();
+        bar.settings.alone = true;
+        bar.note = Some(Note::new("Saved"));
+        bar.rest();
+        let long = "There is nothing on this layer, or not in the selection";
+        bar.note = Some(Note::new(long));
+        let (_, place) = bar.rest().into_iter().find(|(text, _)| text == long).unwrap();
+        // In one row, in the middle.
+        assert!(place.height() < 20.0, "{place:?}");
+        assert!((place.center().x - bar.width / 2.0).abs() < 2.0, "{place:?}");
+    }
+
+    #[test]
+    fn two_colors_can_take_turns() {
+        let mut settings = Settings::default();
+        let (red, blue, green) = ([200, 0, 0], [0, 0, 200], [0, 200, 0]);
+        let go_back = |settings: &mut Settings| {
+            settings.brush.color = settings.color_before().unwrap();
+            settings.brush.color
+        };
+        assert_eq!(settings.color_before(), None);
+        // After a start only the last colors are known.
+        settings.recent[0] = Some(green);
+        assert_eq!(go_back(&mut settings), green);
+        for color in [red, blue, red, red] {
+            settings.brush.color = color;
+            settings.uses(color);
+        }
+        // The rows would say that it was another one: nothing moves in them.
+        assert_eq!(settings.recent[..3], [Some(blue), Some(red), Some(green)]);
+        for color in [blue, red, blue] {
+            assert_eq!(go_back(&mut settings), color);
+        }
+        settings.uses(blue);
+        assert_eq!(go_back(&mut settings), red);
+        // One that was only looked at doesn't count.
+        settings.brush.color = green;
+        assert_eq!([go_back(&mut settings), go_back(&mut settings)], [blue, red]);
     }
 
     #[cfg(target_os = "macos")]
@@ -848,6 +1234,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_tools_stand_in_one_row_on_a_small_laptop() {
+        // A MacBook Air with larger text, or 1920 pixels at 150%.
+        let texts = Bar { width: 1280.0, ..Bar::new() }.rest();
+        let place = |name: &str| texts.iter().find(|(text, _)| text == name).unwrap().1;
+        assert!(place("Layers").top() < place("New").bottom());
+        assert!(place("Fit").top() > place("New").bottom());
     }
 
     #[test]
@@ -1002,8 +1397,9 @@ mod tests {
                 "OK",
                 Answer::Cancel,
             ),
-            (Question::Export, "The paper", Answer::Export { paper: true }),
-            (Question::Export, "Nothing (see-through)", Answer::Export { paper: false }),
+            (Question::Export, "PNG with the paper", Answer::Export(ExportAs::Paper)),
+            (Question::Export, "PNG, see-through", Answer::Export(ExportAs::SeeThrough)),
+            (Question::Export, "JPEG", Answer::Export(ExportAs::Small)),
             (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Restore", Answer::Restore),
             (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Delete it", Answer::Delete),
         ] {
@@ -1080,6 +1476,7 @@ mod tests {
         for (text, action) in [
             ("Select all", Action::Edit(Edit::SelectAll)),
             ("Select nothing", Action::Edit(Edit::SelectNothing)),
+            ("Select what is painted", Action::Edit(Edit::SelectPainted)),
             ("Turn around", Action::Edit(Edit::InvertSelection)),
             ("Fill it", Action::FillSelection),
             ("Clear what is in it", Action::Edit(Edit::Clear)),
@@ -1087,6 +1484,19 @@ mod tests {
             bar.click("Selection");
             bar.click(text);
             assert_eq!(bar.actions.pop(), Some(action));
+            assert!(!bar.rest().iter().any(|(there, _)| there == text), "{text} closes the menu");
+        }
+        // The edge often needs more than one click.
+        bar.click("Selection");
+        bar.settings.edge = 7;
+        for (text, edge) in [
+            ("Bigger", Edge::Bigger(7)),
+            ("Bigger", Edge::Bigger(7)),
+            ("Smaller", Edge::Smaller(7)),
+            ("Softer", Edge::Softer(7)),
+        ] {
+            bar.click(text);
+            assert_eq!(bar.actions.pop(), Some(Action::Edit(Edit::Edge(edge))));
         }
     }
 

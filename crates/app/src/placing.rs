@@ -126,6 +126,21 @@ pub fn moved(lifted: &Lifted, grip: Grip, from: [f64; 2], to: [f64; 2], even: bo
     }
 }
 
+/// Moved by whole pixels of the drawing. `by` says how many, and to which side as it is seen.
+pub fn nudged(old: Placement, view: &View, window: [f64; 2], by: [i32; 2]) -> Placement {
+    // Turned a little, it still goes straight along the pixels. At half a quarter both ways are as
+    // near. Which one it is must not be up to rounding, or Right and Down could go the same way.
+    let quarter = PI / 2.0;
+    let view = View { angle: (view.angle / quarter).round() * quarter, ..*view };
+    let [from, to] = [[0; 2], by].map(|place| view.to_canvas(place.map(f64::from), window));
+    let way = [to[0] - from[0], to[1] - from[1]];
+    let i = usize::from(way[1].abs() > way[0].abs());
+    let far = f64::from(by[0].abs().max(by[1].abs()));
+    let mut middle = old.middle;
+    middle[i] += far.copysign(way[i]);
+    Placement { middle, ..old }
+}
+
 #[cfg(test)]
 mod tests {
     use canvas::Blend;
@@ -146,7 +161,7 @@ mod tests {
 
     #[test]
     fn every_part_can_be_taken() {
-        let view = View { middle: [200.0, 230.0], zoom: 2.0, angle: 0.3 };
+        let view = View { middle: [200.0, 230.0], zoom: 2.0, angle: 0.3, mirrored: false };
         let lifted = lifted(0.5);
         let take = |place| grip(&lifted, &view, WINDOW, view.to_window(place, WINDOW), 1.0);
         for (handle, place) in handles(&lifted) {
@@ -180,6 +195,46 @@ mod tests {
                     if corner && even {
                         assert!((placement.scale[0] - placement.scale[1]).abs() < 1e-9);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_move_it_to_the_side_that_is_seen() {
+        let old = Placement { middle: [10.5, 20.5], scale: [1.0, 2.0], angle: 0.4 };
+        for (angle, mirrored, way) in [
+            (0.0, false, [3.0, 0.0]),
+            (0.0, true, [-3.0, 0.0]),
+            (0.3, false, [3.0, 0.0]),
+            (PI / 2.0, false, [0.0, -3.0]),
+            (PI / 2.0, true, [0.0, -3.0]),
+            (PI, false, [-3.0, 0.0]),
+        ] {
+            let view = View { middle: [200.0, 230.0], zoom: 0.37, angle, mirrored };
+            let new = nudged(old, &view, WINDOW, [3, 0]);
+            let middle = [old.middle[0] + way[0], old.middle[1] + way[1]];
+            assert_eq!(new, Placement { middle, ..old }, "{angle} {mirrored}");
+            // On the screen it really goes to the right.
+            let [from, to] = [old, new].map(|piece| view.to_window(piece.middle, WINDOW));
+            assert!(to[0] - from[0] > (to[1] - from[1]).abs());
+        }
+    }
+
+    #[test]
+    fn at_half_a_quarter_right_and_down_still_go_two_ways() {
+        let old = Placement { middle: [10.5, 20.5], ..lifted(0.0).placement };
+        for steps in [3, 9, 15, 21] {
+            // The wheel turns the view step by step, and the sum is never exact.
+            let angle = (0..steps).fold(0.0, |angle, _| angle + TURN);
+            for middle in [[200.0, 230.0], [640.5, 400.0], [850.0, 600.0], [33.0, 1.5]] {
+                for mirrored in [false, true] {
+                    let view = View { middle, zoom: 0.37, angle, mirrored };
+                    let [right, down] = [[1, 0], [0, 1]].map(|by| {
+                        let new = nudged(old, &view, WINDOW, by).middle;
+                        [0, 1].map(|i| new[i] != old.middle[i])
+                    });
+                    assert_ne!(right, down, "{steps} {middle:?} {mirrored}");
                 }
             }
         }

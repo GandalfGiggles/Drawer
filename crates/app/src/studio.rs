@@ -9,20 +9,25 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use brush::{Brush, Kind, Recipe};
-use canvas::{Adjust, Document, Join, MAX_SIDE, Placement, Tile, View};
+use canvas::{Adjust, Copied, Document, Join, MAX_SIDE, Placement, Tile, View};
 use input::{Pen, SpeedPressure, StrokePoint, feel};
-use project::{Desk, EXTENSION, Saved};
+use project::{Desk, EXTENSION, ExportAs, Saved};
 use render::Lifted;
 use winit::event::TouchPhase;
 
+#[cfg(target_os = "macos")]
+use crate::clipboard::{Clipboard, Found};
 use crate::cropping::{self, Frame};
 use crate::edit::Edit;
 use crate::files::{self, FileJob};
+use crate::motion::Motion;
 use crate::options::Options;
 use crate::painter::{self, Job};
 use crate::placing::{self, Grip};
 use crate::remember;
-use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, Show, Tool, lock};
+use crate::shared::{
+    BIGGEST_BRUSH, LineEnd, Question, Rung, SMALLEST_BRUSH, Shared, Show, Tool, lock,
+};
 use crate::shelf::{self, OwnBrush};
 
 /// One step of the wheel.
@@ -30,6 +35,8 @@ const ZOOM_STEP: f64 = 1.2;
 const TURN_STEP: f64 = std::f64::consts::PI / 12.0;
 /// Two fingers that zoom or turn do as much as one step of the wheel after so many points.
 const POINTS_PER_STEP: f64 = 50.0;
+
+const NOTHING_TO_PASTE: &str = "There is no picture to paste";
 
 /// Sends news to the window thread.
 pub type Tell = Arc<dyn Fn(Message) + Send + Sync>;
@@ -73,7 +80,13 @@ pub enum Message {
         path: PathBuf,
         result: Result<Box<Document>, String>,
         place: bool,
+        /// Where a new layer gets its middle, if not in the middle of the drawing.
+        middle: Option<[f64; 2]>,
     },
+    /// Something was copied, or not. Other programs get it as a PNG.
+    Copied(Result<(), &'static str>),
+    /// Comes into the drawing as a new layer, if there is something.
+    Pasted(Result<Option<Box<Copied>>, String>),
     FirstPicture,
     /// Time for an autosave.
     Tick,
@@ -127,6 +140,10 @@ pub enum Action {
     FullSize,
     ZoomIn,
     ZoomOut,
+    /// Everything is seen as in a mirror, or not any more.
+    Mirror,
+    /// Only the drawing is seen, or the bars and panels are back.
+    Alone,
     Smaller,
     Bigger,
     Choose(Kind),
@@ -141,6 +158,8 @@ pub enum Action {
     Brush,
     /// The next click takes a color, or not any more.
     Pick,
+    /// Back to the color that was used before this one.
+    ColorBefore,
     Use(Tool),
     Edit(Edit),
     /// Draws on this layer.
@@ -151,11 +170,21 @@ pub enum Action {
     PutBack,
     /// Flips what is moved, from left to right or upside down.
     Flip([bool; 2]),
+    /// Moves it by so many pixels to the right and down, as it is seen.
+    Nudge([i32; 2]),
     /// Asks how and where, or does it again in the same way.
     Export,
     ExportAgain,
     /// Adds a picture as a layer.
     Place,
+    /// What is selected on the layer, or all of it.
+    Copy,
+    /// The same with all layers, as they are seen.
+    CopyAsSeen,
+    /// Copies it, and takes it away.
+    Cut,
+    /// As a new layer.
+    Paste,
     /// Asks how big the drawing should become.
     Resize,
     About,
@@ -171,17 +200,14 @@ pub enum Answer {
     Delete,
     Create([u32; 2]),
     Resize([u32; 2]),
-    /// With the paper, or see-through where nothing is drawn.
-    Export {
-        paper: bool,
-    },
+    Export(ExportAs),
 }
 
 /// What only the window can do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
     AskWhereToSave { name: String },
-    AskWhereToExport { name: String },
+    AskWhereToExport { name: String, how: ExportAs },
     AskWhatToOpen,
     AskWhatToPlace,
     Close,
@@ -200,6 +226,13 @@ enum Hold {
     Nothing,
     /// With pressure made up from the speed, or without.
     Drawing(Option<SpeedPressure>),
+    /// `Shift` and a click: a straight line from the end of the last one to where it is let go.
+    /// It is as strong as the pen was at most.
+    Straight {
+        brush: Brush,
+        from: [f64; 2],
+        pressure: f32,
+    },
     /// Takes colors from the drawing.
     Picking,
     /// Goes around what will be selected. Only the first and the last place count for a box.
@@ -282,6 +315,10 @@ pub struct Studio {
     max_side: u32,
     pub held: Held,
     hold: Hold,
+    /// Where the last line ended. A straight one can go on there.
+    last_end: Option<LineEnd>,
+    /// After Undo and Redo only the painter knows where that was.
+    went_back: bool,
     /// The pen, if it is one that points now.
     pen: Option<Pen>,
     pen_touches: bool,
@@ -297,10 +334,10 @@ pub struct Studio {
     folder: String,
     /// The name of the picture that this drawing began with.
     called: Option<String>,
-    /// The last export: where to, and with paper.
-    exported: Option<(PathBuf, bool)>,
+    /// The last export.
+    exported: Option<(PathBuf, ExportAs)>,
     /// What was chosen for the export that is asked about now.
-    paper: bool,
+    export_as: ExportAs,
     /// How many jobs that can change the drawing the painter got.
     changes: u64,
     /// Whether anything was done with this drawing since it was opened or made.
@@ -316,6 +353,8 @@ pub struct Studio {
     /// drawing can have another name by now, which only the running save finds out.
     again: bool,
     chosen: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub clipboard: Clipboard,
     /// The state of the drawing that is in the recovery file.
     autosaved: Option<u64>,
     then: Option<Then>,
@@ -349,6 +388,8 @@ impl Studio {
             max_side: max_side.min(MAX_SIDE),
             held: Held::default(),
             hold: Hold::Nothing,
+            last_end: None,
+            went_back: false,
             pen: None,
             pen_touches: false,
             trackpad: Trackpad::default(),
@@ -364,7 +405,7 @@ impl Studio {
                 .unwrap_or_default(),
             called: None,
             exported: None,
-            paper: true,
+            export_as: ExportAs::default(),
             changes: 0,
             touched: false,
             asked_at: 0,
@@ -373,6 +414,8 @@ impl Studio {
             saving: false,
             again: false,
             chosen: None,
+            #[cfg(target_os = "macos")]
+            clipboard: Clipboard::new(),
             autosaved: None,
             then: None,
             wishes: VecDeque::new(),
@@ -466,6 +509,9 @@ impl Studio {
         for thread in self.threads {
             let _ = thread.join();
         }
+        // The window is gone too early for a copy that was made a moment ago.
+        #[cfg(target_os = "macos")]
+        self.clipboard.put();
     }
 
     /// Keeps the settings and the brushes for the next start, if they changed.
@@ -570,6 +616,12 @@ impl Studio {
                 let point = with_pen(point, self.pen, firmness);
                 let _ = self.painter.send(Job::Move { point, at });
             }
+            Hold::Straight { from, pressure, .. } => {
+                if let Some(pen) = self.pen {
+                    *pressure = pressure.max(feel(pen.pressure, firmness));
+                }
+                show.outline = vec![*from, show.motion.view().to_canvas(place, window)];
+            }
             Hold::Picking => {
                 let _ = self.painter.send(Job::Pick(show.motion.view().to_canvas(place, window)));
             }
@@ -621,6 +673,7 @@ impl Studio {
     pub fn button_down(&mut self, button: Button, at: Instant) -> bool {
         // Also a click on the panels ends what the fingers on a trackpad still do.
         self.trackpad.stop();
+        let last_end = self.last_end();
         let mut show = lock(&self.shared.show);
         let Some(place) = show.pointer.filter(|&place| show.over_canvas(place)) else {
             return false;
@@ -661,13 +714,50 @@ impl Studio {
             let point = stroke_point(&view, place, show.window(), at, self.begun, pressure);
             let point = with_pen(point, self.pen, settings.firmness);
             let brush = settings.brush;
+            let last = last_end.filter(|(_, size)| self.held.shift && *size == show.size);
+            if let Some((from, _)) = last {
+                let pressure = self.pen.map_or(1.0, |_| point.pressure);
+                show.outline = vec![from, view.to_canvas(place, show.window())];
+                self.hold = Hold::Straight { brush, from, pressure };
+                self.shared.bell.ring(Rung::More);
+                return true;
+            }
             let _ = self.painter.send(Job::Down { brush, point, at });
             self.hold = Hold::Drawing(speed);
+            drop(show);
+            if !brush.erases {
+                self.paints_with(brush.color);
+            }
             return true;
         }
         show.moving = true;
         show.fitted = false;
         true
+    }
+
+    /// Where a straight line begins. Only the painter knows for sure, as it can refuse a line.
+    /// While it is still painting, the last line counts, unless Undo or Redo came after it.
+    fn last_end(&self) -> Option<LineEnd> {
+        let status = lock(&self.shared.status);
+        if status.finished == self.changes {
+            status.last_end
+        } else {
+            self.last_end.filter(|_| !self.went_back)
+        }
+    }
+
+    /// Whether something is held that is only shown until it is let go: a straight line, or what
+    /// goes around a selection.
+    pub fn only_shows(&self) -> bool {
+        matches!(self.hold, Hold::Straight { .. } | Hold::Selecting(_))
+    }
+
+    /// The color belongs to the last ones from now on.
+    fn paints_with(&self, color: [u8; 3]) {
+        let news = lock(&self.shared.settings).uses(color);
+        if news {
+            self.shared.refresh_panels();
+        }
     }
 
     /// `Alt` and a click take a color, unless `Alt` takes something out of the selection.
@@ -700,6 +790,7 @@ impl Studio {
                 let brush = settings.brush;
                 let (color, opacity) = (brush.color, brush.opacity);
                 self.change(Job::Edit(Edit::Fill { place, alike, color, opacity }));
+                self.paints_with(color);
             }
             Tool::Wand => self.change(Job::Edit(Edit::SelectAlike { place, alike, join })),
             Tool::Box | Tool::Lasso => {
@@ -746,6 +837,9 @@ impl Studio {
             drop(show);
             self.change(Job::Edit(Edit::Select { corners, join }));
         }
+        if let Hold::Straight { brush, from, pressure } = self.hold {
+            self.draw_straight(brush, from, pressure, at);
+        }
         let firmness = lock(&self.shared.settings).firmness;
         let mut show = lock(&self.shared.show);
         show.moving = false;
@@ -762,10 +856,33 @@ impl Studio {
             let _ = self.painter.send(Job::Up { last, at });
             self.changes += 1;
             self.touched = true;
+            self.last_end = last.map(|point| ([point.x, point.y].map(f64::from), show.size));
+            self.went_back = false;
         }
         self.hold = Hold::Nothing;
         drop(show);
         self.shared.bell.ring(Rung::Once);
+    }
+
+    fn draw_straight(&mut self, brush: Brush, from: [f64; 2], pressure: f32, at: Instant) {
+        self.hold = Hold::Nothing;
+        let mut show = lock(&self.shared.show);
+        let Some(to) = std::mem::take(&mut show.outline).pop() else { return };
+        let size = show.size;
+        drop(show);
+        let time = seconds(self.begun, at);
+        let point = |place: [f64; 2]| {
+            let [x, y] = place.map(|v| v as f32);
+            StrokePoint { pressure, ..StrokePoint::mouse(x, y, time) }
+        };
+        let _ = self.painter.send(Job::Down { brush, point: point(from), at });
+        let _ = self.painter.send(Job::Up { last: Some(point(to)), at });
+        self.changes += 1;
+        self.touched = true;
+        (self.last_end, self.went_back) = (Some((to, size)), false);
+        if !brush.erases {
+            self.paints_with(brush.color);
+        }
     }
 
     /// Away from the user is positive, as on every mouse.
@@ -947,12 +1064,19 @@ impl Studio {
         let needs_hand = matches!(
             action,
             Action::Use(_)
+                | Action::Alone
                 | Action::Activate(_)
                 | Action::PutDown
                 | Action::PutBack
                 | Action::Flip(_)
+                | Action::Nudge(_)
+                | Action::Copy
+                | Action::CopyAsSeen
+                | Action::Cut
+                | Action::Paste
         );
-        if needs_hand && self.is_busy() {
+        let lets_go = action == Action::PutBack && self.only_shows();
+        if needs_hand && self.is_busy() && !lets_go {
             // It is still on the drawing.
             return;
         }
@@ -967,10 +1091,23 @@ impl Studio {
             Action::SaveNumbered => self.save_numbered(),
             // While something is moved, only that is taken back.
             Action::Undo if self.tool().has_end() => self.put_down(false),
-            Action::Undo => self.change(Job::Undo),
-            Action::Redo => self.change(Job::Redo),
-            Action::Fit | Action::FullSize | Action::ZoomIn | Action::ZoomOut => {
-                self.change_view(&action);
+            Action::Undo | Action::Redo => {
+                self.went_back = true;
+                self.change(if action == Action::Undo { Job::Undo } else { Job::Redo });
+            }
+            Action::Fit | Action::FullSize | Action::ZoomIn | Action::ZoomOut | Action::Mirror => {
+                self.change_view(&action)
+            }
+            Action::Alone => {
+                let mut settings = lock(&self.shared.settings);
+                settings.alone ^= true;
+                let alone = settings.alone;
+                drop(settings);
+                if alone {
+                    // Whoever came here by mistake has to find the way back.
+                    self.shared.note("Tab brings the bars back");
+                }
+                self.shared.refresh_panels();
             }
             Action::Smaller => self.resize_brush(1.0 / 1.15),
             Action::Bigger => self.resize_brush(1.15),
@@ -983,7 +1120,10 @@ impl Studio {
                 match id {
                     Some(id) => self.choose_own(id),
                     None => {
-                        lock(&self.shared.settings).maker = true;
+                        let mut settings = lock(&self.shared.settings);
+                        // Without the bars nobody would see it.
+                        (settings.maker, settings.alone) = (true, false);
+                        drop(settings);
                         self.shared.note("You have no brushes of your own yet");
                     }
                 }
@@ -1033,14 +1173,34 @@ impl Studio {
                 self.shared.bell.ring(Rung::Once);
                 self.shared.refresh_panels();
             }
+            Action::ColorBefore => {
+                let mut settings = lock(&self.shared.settings);
+                if let Some(color) = settings.color_before() {
+                    settings.brush.color = color;
+                    drop(settings);
+                    self.shared.refresh_panels();
+                }
+            }
             Action::Use(tool) => self.use_this(tool),
-            Action::Edit(edit) => self.change(Job::Edit(edit)),
+            Action::Edit(edit) => {
+                if matches!(edit, Edit::Turn(_)) {
+                    // The last line ends somewhere else now.
+                    self.last_end = None;
+                }
+                self.change(Job::Edit(edit));
+            }
             Action::Activate(id) => drop(self.painter.send(Job::Activate(id))),
             Action::FillSelection => {
                 let Brush { color, opacity, .. } = lock(&self.shared.settings).brush;
                 self.change(Job::Edit(Edit::FillSelection { color, opacity }));
+                self.paints_with(color);
             }
             Action::PutDown => self.put_down(true),
+            Action::PutBack if lets_go => {
+                self.hold = Hold::Nothing;
+                lock(&self.shared.show).outline.clear();
+                self.shared.bell.ring(Rung::Once);
+            }
             Action::PutBack => self.put_down(false),
             Action::Flip(sides) => {
                 let moves = self.tool() == Tool::Move;
@@ -1054,12 +1214,32 @@ impl Studio {
                 }
                 self.shared.bell.ring(Rung::Once);
             }
+            Action::Nudge(by) => {
+                let moves = self.tool() == Tool::Move;
+                let mut show = lock(&self.shared.show);
+                let (view, window) = (show.motion.view(), show.window());
+                if let Some(lifted) = show.lifted.as_mut().filter(|_| moves) {
+                    // From where it is seen: a drag can leave it half a pixel away from there,
+                    // and then one key could move it by two.
+                    let from = lifted.placement.settled(lifted.bounds);
+                    lifted.placement = placing::nudged(from, &view, window, by);
+                }
+                drop(show);
+                self.shared.bell.ring(Rung::Once);
+            }
             Action::Export => self.ask(Some(Question::Export)),
             Action::ExportAgain => match self.exported.clone() {
-                Some((path, paper)) => self.export(path, paper),
+                Some((path, how)) => self.export(path, how),
                 None => self.ask(Some(Question::Export)),
             },
             Action::Place => self.wishes.push_back(Wish::AskWhatToPlace),
+            Action::Copy => self.take_copy(false),
+            Action::CopyAsSeen => self.take_copy(true),
+            Action::Cut => {
+                self.take_copy(false);
+                self.change(Job::Edit(Edit::Clear));
+            }
+            Action::Paste => self.paste(),
             Action::Resize => {
                 // The size as it is after everything that was done until now.
                 let shared = Arc::clone(&self.shared);
@@ -1085,12 +1265,11 @@ impl Studio {
 
     /// Whether something that is moved, or a tool like that, can stay while this happens.
     fn leaves_lifted(&self, action: &Action) -> bool {
-        use Action::{Answer, Fit, Flip, FullSize, PutBack, PutDown, Undo, Use, ZoomIn, ZoomOut};
-        let same = matches!(
-            action,
-            Fit | FullSize | ZoomIn | ZoomOut | Undo | PutDown | PutBack | Flip(_) | Answer(_)
-        );
-        same || *action == Use(self.tool())
+        use Action::{Alone, Fit, FullSize, Mirror, ZoomIn, ZoomOut};
+        use Action::{Answer, Flip, Nudge, PutBack, PutDown, Undo, Use};
+        let view = matches!(action, Fit | FullSize | ZoomIn | ZoomOut | Mirror | Alone);
+        let piece = matches!(action, Undo | PutDown | PutBack | Flip(_) | Nudge(_));
+        view || piece || matches!(action, Answer(_)) || *action == Use(self.tool())
     }
 
     fn use_this(&mut self, tool: Tool) {
@@ -1150,11 +1329,11 @@ impl Studio {
         self.shared.refresh_panels();
     }
 
-    fn export(&mut self, path: PathBuf, paper: bool) {
-        self.exported = Some((path.clone(), paper));
+    fn export(&mut self, path: PathBuf, how: ExportAs) {
+        self.exported = Some((path.clone(), how));
         let files = self.files.clone();
         self.copy(move |document, _| {
-            let _ = files.send(FileJob::Export { document, path, paper });
+            let _ = files.send(FileJob::Export { document, path, how });
         });
     }
 
@@ -1202,18 +1381,75 @@ impl Studio {
         if drawing || nothing_yet {
             self.open_this(path);
         } else {
-            let _ = self.files.send(FileJob::Place(path));
+            let _ = self.files.send(FileJob::Place(path, None));
         }
     }
 
-    fn place(&mut self, picture: Box<Document>, name: String) {
+    /// As a new layer, with its middle at this place or in the middle.
+    fn place(&mut self, picture: Box<Document>, name: Option<String>, middle: Option<[f64; 2]>) {
         if self.is_busy() {
             self.let_go(Instant::now());
         }
         self.end_tool();
-        self.change(Job::Place(picture, name));
-        // It is in the middle. Most of the time it belongs somewhere else.
+        self.change(Job::Place(picture, name, middle));
+        // Most of the time it belongs somewhere else.
         self.use_this(Tool::Move);
+    }
+
+    fn take_copy(&mut self, as_seen: bool) {
+        #[cfg(target_os = "macos")]
+        let ready = self.clipboard.expect();
+        let files = self.files.clone();
+        self.copy(move |document, _| {
+            let _ = files.send(FileJob::Copy {
+                document,
+                as_seen,
+                #[cfg(target_os = "macos")]
+                ready,
+            });
+        });
+    }
+
+    fn paste(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.clipboard.is_own() {
+            let files = match self.clipboard.look() {
+                Some(Found::Files(paths)) => {
+                    // Like everything else that is pasted, they come to where the eyes are.
+                    let seen = Some(self.seen_middle());
+                    paths.into_iter().map(|path| FileJob::Place(path, seen)).collect()
+                }
+                Some(Found::Picture(bytes)) => vec![FileJob::PasteThis(bytes)],
+                None => return self.shared.note(NOTHING_TO_PASTE),
+            };
+            files.into_iter().for_each(|job| drop(self.files.send(job)));
+            return;
+        }
+        let files = self.files.clone();
+        // Through the painter, so that it can't overtake a copy.
+        self.copy(move |_, _| drop(files.send(FileJob::Paste)));
+    }
+
+    /// The place of the drawing in the middle of what is seen.
+    #[cfg(target_os = "macos")]
+    fn seen_middle(&self) -> [f64; 2] {
+        let show = lock(&self.shared.show);
+        show.motion.view().to_canvas(middle(show.region), show.window())
+    }
+
+    /// To where it was, if that is seen now. Otherwise to the middle of what is seen.
+    fn put_in(&mut self, Copied { picture, home }: Copied) {
+        let show = lock(&self.shared.show);
+        let (view, window, region) = (show.motion.view(), show.window(), show.region);
+        let is_seen = |place| {
+            let [x, y] = view.to_window(place, window);
+            let [left, top, right, bottom] = region;
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        };
+        let home = home.filter(|&(place, size)| size == show.size && is_seen(place));
+        let place = home.map_or_else(|| view.to_canvas(middle(region), window), |home| home.0);
+        drop(show);
+        self.place(Box::new(picture), None, Some(place));
     }
 
     fn change(&mut self, job: Job) {
@@ -1235,14 +1471,19 @@ impl Studio {
         let (now, window, around) = (Instant::now(), show.window(), middle(show.region));
         match action {
             Action::Fit => {
-                let view = crate::motion::fit(show.size, show.region, window);
+                let mirrored = show.motion.view().mirrored;
+                let view = crate::motion::fit(show.size, show.region, window, mirrored);
                 show.motion.glide(view, now);
             }
+            Action::Mirror => show.motion.mirror(around, window),
             Action::FullSize => full_size(&mut show, around, now),
             Action::ZoomIn => show.motion.zoom_by(ZOOM_STEP * ZOOM_STEP, around, window, now),
             _ => show.motion.zoom_by(1.0 / (ZOOM_STEP * ZOOM_STEP), around, window, now),
         }
-        show.fitted = *action == Action::Fit;
+        // In a mirror it fits just as well.
+        if *action != Action::Mirror {
+            show.fitted = *action == Action::Fit;
+        }
         drop(show);
         self.shared.bell.ring(Rung::More);
         self.shared.refresh_panels();
@@ -1418,14 +1659,14 @@ impl Studio {
             Answer::Delete => {
                 let _ = self.files.send(FileJob::DeleteOrphan);
             }
-            Answer::Export { paper } => {
-                self.paper = paper;
+            Answer::Export(how) => {
+                self.export_as = how;
                 let mut name = self.name();
                 if self.path.is_none() && self.called.is_some() {
                     // Not over the photo.
                     name += " edited";
                 }
-                self.wishes.push_back(Wish::AskWhereToExport { name });
+                self.wishes.push_back(Wish::AskWhereToExport { name, how });
             }
             Answer::Resize(size) => {
                 let most = self.max_side;
@@ -1505,7 +1746,11 @@ impl Studio {
         let own = if brush.kind == Kind::Own { settings.own } else { 0 };
         let show = lock(&self.shared.show);
         // A drawing that fills the window should fill any other window too.
-        let view = (!show.fitted).then(|| show.motion.view());
+        // The mirror is only for now, but the same part should be seen again.
+        let view = (!show.fitted).then(|| match show.motion.view() {
+            view if view.mirrored => view.in_mirror(middle(show.region), show.window()),
+            view => view,
+        });
         Desk { view, brush, own }
     }
 
@@ -1521,9 +1766,13 @@ impl Studio {
         self.trackpad.stop();
         let mut show = lock(&self.shared.show);
         (show.lifted, show.crop) = (None, None);
+        show.outline = Vec::new();
+        (self.last_end, self.went_back) = (None, false);
         show.size = [document.width(), document.height()];
         show.paper = document.paper;
         show.fitted = true;
+        // Not in a mirror any more.
+        show.motion = Motion::new();
         show.refit();
         if let Some(view) = desk.and_then(|desk| desk.view) {
             let window = show.window();
@@ -1668,7 +1917,7 @@ impl Studio {
                 Err(problem) => self.cant_open(&path, &problem),
             },
             Message::SaveTo(Some(path)) => {
-                let path = files::with_ending(path, EXTENSION);
+                let path = files::with_ending(path, &[EXTENSION]);
                 if self.saving {
                     self.chosen = Some(path);
                 } else {
@@ -1678,14 +1927,15 @@ impl Studio {
             // Then whatever comes next must not happen either.
             Message::SaveTo(None) => self.then = None,
             Message::ExportTo(Some(path)) => {
-                self.export(files::with_ending(path, "png"), self.paper);
+                let how = self.export_as;
+                self.export(files::with_ending(path, how.endings()), how);
             }
             Message::ExportTo(None) => {}
             Message::OpenFrom(Some(path)) => self.go_on(Then::OpenThis(path)),
-            Message::PlaceFrom(Some(path)) => drop(self.files.send(FileJob::Place(path))),
+            Message::PlaceFrom(Some(path)) => drop(self.files.send(FileJob::Place(path, None))),
             Message::OpenFrom(None) | Message::PlaceFrom(None) => {}
-            Message::Picture { path, result, place } => match result {
-                Ok(picture) if place => self.place(picture, stem(&path)),
+            Message::Picture { path, result, place, middle } => match result {
+                Ok(picture) if place => self.place(picture, Some(stem(&path)), middle),
                 Ok(picture) if picture.width().max(picture.height()) > self.max_side => {
                     self.ask(Some(Question::Problem(
                         "The picture is too big for the graphics of this computer.".to_owned(),
@@ -1703,6 +1953,18 @@ impl Studio {
                 }
                 Err(problem) => self.cant_open(&path, &problem),
             },
+            Message::Copied(result) => {
+                #[cfg(target_os = "macos")]
+                self.clipboard.put();
+                if let Err(problem) = result {
+                    self.shared.note(problem);
+                }
+            }
+            Message::Pasted(Ok(Some(copied))) => self.put_in(*copied),
+            Message::Pasted(Ok(None)) => self.shared.note(NOTHING_TO_PASTE),
+            Message::Pasted(Err(problem)) => {
+                self.ask(Some(Question::Problem(format!("It can't be pasted: {problem}."))));
+            }
             Message::Hand(hand, at) => match hand {
                 Hand::Move(place) => self.mouse(Some(place), at),
                 Hand::Down => {
@@ -1836,7 +2098,8 @@ fn middle([left, top, right, bottom]: [f64; 4]) -> [f64; 2] {
 fn full_size(show: &mut Show, around: [f64; 2], now: Instant) {
     let window = show.window();
     let place = show.motion.view().to_canvas(around, window);
-    let view = View { zoom: 1.0, angle: 0.0, middle: place };
+    let mirrored = show.motion.view().mirrored;
+    let view = View { zoom: 1.0, angle: 0.0, middle: place, mirrored };
     show.motion.glide(view.holding(place, around, window), now);
 }
 

@@ -1,14 +1,20 @@
 //! Saving and opening, on their own thread, so that drawing never waits for a disk.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use canvas::Document;
-use project::{Desk, EXTENSION, Saved};
+use canvas::{Copied, Document};
+use project::{Desk, EXTENSION, ExportAs, Saved};
 
+#[cfg(target_os = "macos")]
+use crate::clipboard::Ready;
+use crate::edit::can_paint;
 use crate::recovery::Recovery;
 use crate::remember::FILE;
+#[cfg(target_os = "macos")]
+use crate::shared::lock;
 use crate::shelf::{self, OwnBrush};
 use crate::studio::{Alarm, Message, Tell};
 
@@ -33,14 +39,28 @@ pub enum FileJob {
     Export {
         document: Document,
         path: PathBuf,
-        paper: bool,
+        how: ExportAs,
     },
     Open {
         path: PathBuf,
         desk: Desk,
     },
-    /// A picture that becomes a layer.
-    Place(PathBuf),
+    /// A picture that becomes a layer, with its middle at this place of the drawing, or in the
+    /// middle of the drawing.
+    Place(PathBuf, Option<[f64; 2]>),
+    /// Copies what is selected on the active layer, or in everything that is seen.
+    Copy {
+        document: Document,
+        as_seen: bool,
+        /// Only a Mac can give it to other programs until now.
+        #[cfg(target_os = "macos")]
+        ready: Ready,
+    },
+    /// What was copied last comes back.
+    Paste,
+    /// The picture of another program, as it would be in a file.
+    #[cfg(target_os = "macos")]
+    PasteThis(Vec<u8>),
     /// Another drawing takes the place of this one, and it has no file yet.
     Forget,
     /// The file that the drawing has now. Not every drawing that was read takes the place of this
@@ -94,6 +114,7 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
         tell(Message::Found { name: orphan.name(), minutes: orphan.age.as_secs() / 60 });
     }
     let (mut restored, mut keep) = (false, false);
+    let mut copied: Option<Copied> = None;
     // Ends when the window is gone, but not before everything is written.
     for job in jobs {
         match job {
@@ -115,18 +136,45 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
                 let result = result.map(|_| ()).map_err(|problem| problem.to_string());
                 tell(Message::CopySaved { path, result });
             }
-            FileJob::Export { document, path, paper } => {
-                let result = project::export(&document, &path, paper);
+            FileJob::Export { document, path, how } => {
+                let result = project::export(&document, &path, how);
                 let result = result.map_err(|problem| problem.to_string());
                 tell(Message::Exported { path, result });
             }
             FileJob::Open { path, .. } if path.is_file() && !project::is_drawing(&path) => {
                 let result = project::open_picture(&path).map_err(|p| p.to_string());
-                tell(Message::Picture { path, result: result.map(Box::new), place: false });
+                let (result, middle) = (result.map(Box::new), None);
+                tell(Message::Picture { path, result, place: false, middle });
             }
-            FileJob::Place(path) => {
+            FileJob::Place(path, middle) => {
                 let result = project::open_picture(&path).map_err(|p| p.to_string());
-                tell(Message::Picture { path, result: result.map(Box::new), place: true });
+                let result = result.map(Box::new);
+                tell(Message::Picture { path, result, place: true, middle });
+            }
+            FileJob::Copy {
+                document,
+                as_seen,
+                #[cfg(target_os = "macos")]
+                ready,
+            } => {
+                let seen = if as_seen { Ok(()) } else { can_paint(&document) };
+                let new = seen.and_then(|()| {
+                    project::copy(&document, as_seen).ok_or("There is nothing to copy")
+                });
+                tell(Message::Copied(new.map(|new| {
+                    #[cfg(target_os = "macos")]
+                    if let Ok(png) = project::png(&new.picture) {
+                        *lock(&ready) = Some(png);
+                    }
+                    copied = Some(new);
+                })));
+            }
+            FileJob::Paste => tell(Message::Pasted(Ok(copied.clone().map(Box::new)))),
+            #[cfg(target_os = "macos")]
+            FileJob::PasteThis(bytes) => {
+                let result = project::read_picture(&bytes).map_err(|p| p.to_string());
+                let new = |picture| Some(Box::new(Copied { picture, home: None }));
+                tell(Message::Pasted(result.map(new)));
             }
             FileJob::Open { path, desk } => {
                 let result = project::open(&path, desk).map_err(|problem| problem.to_string());
@@ -208,13 +256,14 @@ fn numbered(path: &Path) -> PathBuf {
 }
 
 /// What was chosen in the window of the system, with the right ending.
-pub fn with_ending(path: PathBuf, wanted: &str) -> PathBuf {
-    if path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case(wanted)) {
+pub fn with_ending(path: PathBuf, right: &[&str]) -> PathBuf {
+    let is_right = |ending: &OsStr| right.iter().any(|right| ending.eq_ignore_ascii_case(right));
+    if path.extension().is_some_and(is_right) {
         return path;
     }
     let mut name = path.into_os_string();
     name.push(".");
-    name.push(wanted);
+    name.push(right[0]);
     name.into()
 }
 
@@ -236,11 +285,16 @@ mod tests {
 
     #[test]
     fn names_end_correctly() {
-        let end = |name: &str| with_ending(name.into(), EXTENSION).to_string_lossy().into_owned();
+        let end =
+            |name: &str| with_ending(name.into(), &[EXTENSION]).to_string_lossy().into_owned();
         assert_eq!(end("a.drawer"), "a.drawer");
         assert_eq!(end("a.Drawer"), "a.Drawer");
         assert_eq!(end("a"), "a.drawer");
-        assert_eq!(with_ending("a.b".into(), "png"), PathBuf::from("a.b.png"));
+        assert_eq!(with_ending("a.b".into(), &["png"]), PathBuf::from("a.b.png"));
+        let small = |name: &str| with_ending(name.into(), ExportAs::Small.endings());
+        for (name, right) in [("a", "a.jpg"), ("a.JPEG", "a.JPEG"), ("a.png", "a.png.jpg")] {
+            assert_eq!(small(name), PathBuf::from(right));
+        }
         assert_eq!(end("version 1.5"), "version 1.5.drawer");
     }
 }
