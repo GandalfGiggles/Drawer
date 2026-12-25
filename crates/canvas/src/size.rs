@@ -1,4 +1,4 @@
-//! Another size for a drawing: cropping, scaling, and putting a picture into it.
+//! Another size for a drawing: cropping, scaling, turning, and putting a picture into it.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,6 +8,16 @@ use rayon::prelude::*;
 use crate::document::{Document, SizeError};
 use crate::lift::{Color, color};
 use crate::tile::{TILE, Tile, Tiles};
+
+/// What can be done with a whole drawing that leaves every pixel as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// By a quarter.
+    Left,
+    Right,
+    /// Left becomes right.
+    Over,
+}
 
 impl Document {
     /// Only this part: left, top, right and bottom. The last two are just outside. Nothing is
@@ -31,10 +41,17 @@ impl Document {
         Ok(self.with_tiles(to, |tiles| scaled(tiles, to, &steps)))
     }
 
-    /// The lowest layer of another drawing becomes a new layer in the middle of this one. If it
-    /// is too big, it gets just as small as it has to. Nothing is selected afterwards, so that
-    /// it can be moved as a whole.
-    pub fn place(&mut self, picture: &Document, name: String) {
+    /// All layers together. Nothing is selected afterwards.
+    pub fn turned(&self, turn: Turn) -> Self {
+        let [width, height] = self.size();
+        let size = if turn == Turn::Over { [width, height] } else { [height, width] };
+        self.with_tiles(size, |tiles| turned(tiles, [width, height], size, turn))
+    }
+
+    /// The lowest layer of another drawing becomes a new layer: with its middle at this place, or
+    /// in the middle. If it is too big, it gets just as small as it has to. Nothing is selected
+    /// afterwards, so that it can be moved as a whole.
+    pub fn place(&mut self, picture: &Document, name: Option<String>, middle: Option<[f64; 2]>) {
         let [wide, high] = [self.width(), self.height()].map(f64::from);
         let [width, height] = [picture.width(), picture.height()].map(f64::from);
         let scale = (wide / width).min(high / height);
@@ -44,10 +61,19 @@ impl Document {
         });
         let picture = small.as_ref().unwrap_or(picture);
         let (from, to) = (picture.size(), self.size());
-        let start = [0, 1].map(|i| -((to[i] - from[i]) as isize / 2));
+        let start = [0, 1].map(|i| {
+            let most = to[i] - from[i];
+            let corner = middle.map_or(most / 2, |middle| {
+                // All of it stays inside.
+                (middle[i] - from[i] as f64 / 2.0).round().clamp(0.0, most as f64) as usize
+            });
+            -(corner as isize)
+        });
         self.new_layer();
         let active = self.active;
-        self.layers[active].info.name = name;
+        if let Some(name) = name {
+            self.layers[active].info.name = name;
+        }
         self.layers[active].tiles = shifted(&picture.layers[0].tiles, from, to, start);
         self.selection = None;
     }
@@ -119,6 +145,46 @@ fn shifted(old: &Tiles, from: [usize; 2], to: [usize; 2], start: [isize; 2]) -> 
             }
         }
         new.filter(|tile| !tile.is_empty())
+    })
+}
+
+/// The same pixels, turned or flipped.
+fn turned(old: &Tiles, from: [usize; 2], to: [usize; 2], turn: Turn) -> Tiles {
+    // Where a new pixel comes from.
+    let source = |x: usize, y: usize| match turn {
+        Turn::Left => [from[0] - 1 - y, x],
+        Turn::Right => [y, from[1] - 1 - x],
+        Turn::Over => [from[0] - 1 - x, y],
+    };
+    let tile_of = |place: [usize; 2]| old.get(old.index(place[0], place[1])?);
+    all_tiles(to, |column, row| {
+        let along = |tile: usize, side: usize| tile * TILE..((tile + 1) * TILE).min(side);
+        let (across, down) = (along(column, to[0]), along(row, to[1]));
+        // It is made of four old tiles at most, and its corners are in all of them.
+        let mut corners = [across.start, across.end - 1]
+            .into_iter()
+            .flat_map(|x| [source(x, down.start), source(x, down.end - 1)]);
+        if corners.all(|place| tile_of(place.map(|v| v / TILE)).is_none()) {
+            return None;
+        }
+        let mut new = Tile::empty();
+        let pixels = Arc::make_mut(&mut new).pixels_mut();
+        for y in down {
+            // The pixels of a row come from a row or a column, so the tile seldom changes.
+            let (mut place, mut tile) = ([usize::MAX; 2], None);
+            for x in across.clone() {
+                let from = source(x, y);
+                if place != from.map(|v| v / TILE) {
+                    place = from.map(|v| v / TILE);
+                    tile = tile_of(place).map(|tile| tile.pixels());
+                }
+                if let Some(tile) = tile {
+                    let [from_x, from_y] = from.map(|v| v % TILE);
+                    pixels[y % TILE * TILE + x % TILE] = tile[from_y * TILE + from_x];
+                }
+            }
+        }
+        Some(new).filter(|tile| !tile.is_empty())
     })
 }
 
@@ -287,6 +353,51 @@ mod tests {
     }
 
     #[test]
+    fn turning_keeps_every_pixel() {
+        for [width, height] in [[700, 500], [256, 128], [129, 1], [1, 300], [128, 384]] {
+            let mut document = painted(width, height, at);
+            document.new_layer();
+            document.selection = Some(crate::Mask::everything(width, height).into());
+            let [w, h] = [width, height].map(|side| side as usize);
+            for (turn, size) in [(Turn::Left, [h, w]), (Turn::Right, [h, w]), (Turn::Over, [w, h])]
+            {
+                let new = document.turned(turn);
+                assert_eq!(new.size(), size);
+                assert!(new.selection.is_none() && new.layers.len() == 2);
+                let tiles = &new.layers[0].tiles;
+                for y in 0..tiles.down() * TILE {
+                    for x in 0..tiles.across() * TILE {
+                        let wanted = if x >= size[0] || y >= size[1] {
+                            0
+                        } else {
+                            match turn {
+                                Turn::Left => at(w - 1 - y, x),
+                                Turn::Right => at(y, h - 1 - x),
+                                Turn::Over => at(w - 1 - x, y),
+                            }
+                        };
+                        assert_eq!(tiles.pixel(x, y), wanted, "{turn:?} {size:?} {x} {y}");
+                    }
+                }
+                // Nothing is kept where nothing is.
+                assert_eq!(new.layers[1].tiles.filled().count(), 0);
+                assert!(tiles.filled().all(|(_, tile)| !tile.is_empty()));
+            }
+            // What is at the upper left goes to the upper right with a turn to the right.
+            let right = document.turned(Turn::Right);
+            assert_eq!(right.layers[0].tiles.pixel(h - 1, 0), at(0, 0));
+            let back = right.turned(Turn::Left);
+            for index in 0..document.layers[0].tiles.len() {
+                let [old, new] = [&document, &back].map(|document| {
+                    let tile = document.layers[0].tiles.get(index);
+                    tile.filter(|tile| !tile.is_empty()).map(|tile| tile.pixels())
+                });
+                assert!(old == new);
+            }
+        }
+    }
+
+    #[test]
     fn cropping_keeps_every_pixel() {
         let document = painted(700, 500, at);
         for part in [
@@ -362,15 +473,44 @@ mod tests {
     fn a_picture_gets_its_place() {
         let picture = painted(301, 201, |_, _| pixel([1, 2, 3, 255]));
         let mut document = Document::new(500, 401).unwrap();
-        document.place(&picture, "Cat".to_owned());
+        document.place(&picture, Some("Cat".to_owned()), None);
         assert_eq!((document.active, document.layers[1].info.name.as_str()), (1, "Cat"));
         let look = |document: &Document, x, y| document.layers[1].tiles.pixel(x, y) >> 24;
         assert_eq!([look(&document, 98, 200), look(&document, 99, 200)], [0, 255]);
         assert_eq!([look(&document, 399, 300), look(&document, 400, 300)], [255, 0]);
         // One that is too big fits exactly, and nothing of it is lost.
         let mut small = Document::new(100, 100).unwrap();
-        small.place(&picture, String::new());
+        small.place(&picture, None, None);
         assert_eq!([look(&small, 0, 50), look(&small, 99, 50)], [255, 255]);
         assert_eq!([look(&small, 50, 15), look(&small, 50, 18)], [0, 255]);
+    }
+
+    #[test]
+    fn what_is_copied_comes_back_to_its_place() {
+        let mut document = painted(700, 500, at);
+        let corners = [[133.0, 90.0], [610.0, 90.0], [610.0, 401.0], [133.0, 401.0]];
+        document.selection = Some(crate::Mask::polygon(700, 500, &corners).into());
+        let copied = document.copied().unwrap();
+        let Some((middle, _)) = copied.home else { panic!("it has a home") };
+        document.place(&copied.picture, None, Some(middle));
+        assert_eq!(document.layers[1].info.name, "Layer 2");
+        for (x, y) in (0..700).flat_map(|x| (0..500).map(move |y| (x, y))) {
+            let inside = (133..610).contains(&x) && (90..401).contains(&y);
+            let wanted = if inside { at(x, y) } else { 0 };
+            assert_eq!(document.layers[1].tiles.pixel(x, y), wanted, "{x} {y}");
+        }
+        // Everything of it stays in the drawing, wherever it should go.
+        let picture = painted(100, 80, |_, _| pixel([1, 2, 3, 255]));
+        for (middle, corner) in [
+            ([-900.0, 9000.0], [0, 420]),
+            ([690.0, 0.0], [600, 0]),
+            ([200.4, 100.0], [150, 60]),
+            ([f64::NAN; 2], [0, 0]),
+        ] {
+            let mut document = Document::new(700, 500).unwrap();
+            document.place(&picture, None, Some(middle));
+            let bounds = crate::Piece::lift(&document).unwrap().bounds();
+            assert_eq!(bounds, [corner[0], corner[1], corner[0] + 100, corner[1] + 80]);
+        }
     }
 }

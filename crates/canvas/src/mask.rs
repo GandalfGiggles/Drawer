@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::tile::TILE;
+use crate::tile::{TILE, Tiles, pixel_parts};
 
 const FULL: u8 = 255;
 
@@ -60,6 +60,18 @@ impl Mask {
     pub fn nothing(width: u32, height: u32) -> Self {
         let mut mask = Self::everything(width, height);
         mask.tiles.fill(Cover::Nothing);
+        mask
+    }
+
+    /// What is on a layer, as strongly as it is painted there.
+    pub fn painted(width: u32, height: u32, tiles: &Tiles) -> Self {
+        let mut mask = Self::nothing(width, height);
+        mask.tiles.par_iter_mut().enumerate().for_each(|(index, cover)| {
+            if let Some(tile) = tiles.get(index) {
+                let strong = tile.pixels().iter().map(|&pixel| pixel_parts(pixel)[3]);
+                *cover = Cover::new(strong.collect());
+            }
+        });
         mask
     }
 
@@ -161,6 +173,10 @@ impl Mask {
         self.width.div_ceil(TILE)
     }
 
+    pub(crate) fn size(&self) -> [usize; 2] {
+        [self.width, self.height]
+    }
+
     /// Puts another tile there and returns the old one.
     pub(crate) fn exchange(&mut self, index: usize, cover: Cover) -> Cover {
         std::mem::replace(&mut self.tiles[index], cover)
@@ -184,6 +200,12 @@ impl Mask {
 
     pub fn is_empty(&self) -> bool {
         self.bounds().is_none()
+    }
+
+    /// Whether a line around it can be seen. It is where half of a pixel is covered.
+    pub fn has_outline(&self) -> bool {
+        let half = |pixel: u8| if pixel > FULL / 2 { FULL } else { 0 };
+        !self.with(self, |pixel, _| half(pixel)).is_empty()
     }
 
     /// Left, top, right and bottom of what is covered. The last two are just outside.
