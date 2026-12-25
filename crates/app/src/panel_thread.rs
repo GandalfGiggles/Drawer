@@ -27,6 +27,8 @@ pub fn context() -> egui::Context {
     context.set_theme(egui::Theme::Dark);
     // These keys zoom the drawing.
     context.options_mut(|options| options.zoom_with_keyboard = false);
+    #[cfg(target_os = "macos")]
+    context.add_font_provider(Arc::new(crate::mac_letters::find));
     context
 }
 
@@ -94,13 +96,24 @@ fn run(
 ) -> Duration {
     input.time = Some(begun.elapsed().as_secs_f64());
     let before = *lock(&shared.settings);
-    let facts = {
+    let (facts, draws) = {
         let status = lock(&shared.status).clone();
         let shelf = lock(&shared.shelf).clone();
         let show = lock(&shared.show);
         let over = show.pointer.is_some_and(|place| show.over_canvas(place));
-        Facts::new(status, &show, shelf, over)
+        let draws = input.events.iter().any(|event| match event {
+            egui::Event::PointerButton { pos, pressed: true, .. } => {
+                show.over_canvas([pos.x, pos.y].map(|v| f64::from(v) * show.scale))
+            }
+            _ => false,
+        });
+        (Facts::new(status, &show, shelf, over), draws)
     };
+    if draws {
+        // Whoever draws doesn't write any more, and the next key is for the drawing. egui sees
+        // that itself after a click, but not after a line.
+        context.memory_mut(egui::Memory::stop_text_input);
+    }
     let mut settings = before;
     let mut actions = Vec::new();
     let mut free = egui::Rect::NOTHING;
@@ -167,4 +180,41 @@ fn run(
     tell(Message::Panels { output: Box::new(output.platform_output), actions });
     let view = output.viewport_output.get(&egui::ViewportId::ROOT);
     view.map_or(Duration::MAX, |view| view.repaint_delay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinching_and_scrolling_with_cmd_never_zoom_the_panels() {
+        let context = context();
+        let command = egui::Modifiers::COMMAND;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: command,
+        };
+        let scroll = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 300.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: command,
+        };
+        let events = vec![
+            egui::Event::ModifiersChanged(command),
+            egui::Event::Zoom(2.0),
+            scroll,
+            key(egui::Key::Plus),
+        ];
+        // What a change of the zoom would do shows only in the next pass.
+        for events in [events, Vec::new()] {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = context.run_ui(input, |_| {});
+        }
+        assert_eq!(context.zoom_factor(), 1.0);
+    }
 }

@@ -10,13 +10,16 @@ use render::{Effort, FrameMeter, FrameRate, Lifted, Lines, Look, News, Pace, Rin
 use crate::shared::{Rung, Shared, Tool, lock};
 use crate::speed_test::SpeedTest;
 use crate::studio::{Alarm, Message, Tell};
-use crate::{cropping, placing};
+use crate::{cropping, placing, platform};
 
 /// After the last movement it goes on for a moment. That keeps the frames even while drawing,
 /// also with a mouse that says less often where it is than the screen shows pictures.
-const AFTERGLOW: Duration = Duration::from_millis(250);
+pub const AFTERGLOW: Duration = Duration::from_millis(250);
 /// How soon to look again whether a hidden window can be seen.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// The same on a Mac while it opens, because it gives the first picture only when the window is
+/// there, and the user waits for that.
+const LOOK_SOON: Duration = Duration::from_millis(5);
 /// Tiles that are handed over in one frame. The rest comes with the next ones.
 const MOST_PATCHES: usize = 80;
 /// Without a screen, one is made up.
@@ -32,6 +35,7 @@ pub fn start(
     let thread = std::thread::Builder::new().name("display".to_owned());
     let run = move || {
         let _alarm = Alarm::new(&tell, "display");
+        platform::hurry();
         lock(&shared.status).graphics = screen.describe();
         let (meter, pace) = Default::default();
         let (lifted, recolor, floats) = (None, None, false);
@@ -109,7 +113,8 @@ impl Display {
             self.screen.set_frame_rate(rate, screen_hz);
             let Some(frame) = self.screen.begin() else {
                 self.meter.pause();
-                self.shared.bell.sleep(LOOK_AGAIN);
+                let soon = first && cfg!(target_os = "macos");
+                self.shared.bell.sleep(if soon { LOOK_SOON } else { LOOK_AGAIN });
                 owed = true;
                 continue;
             };
@@ -197,7 +202,7 @@ impl Display {
             let fresh = lock(&self.shared.fresh);
             fresh.floats
         } {
-            let (news, _, _, left) = self.drawing_news();
+            let (news, _, _, left) = self.drawing_news(true);
             let nothing = news.patches.is_empty();
             self.screen.bring(news);
             let mut fresh = lock(&self.shared.fresh);
@@ -267,17 +272,19 @@ impl Display {
     /// New pixels, when the hand made them, how long the brush needed, and whether there are
     /// more.
     fn news(&mut self) -> (News, Option<Instant>, Duration, bool) {
-        // What came since `change_over` belongs together, and waits for the next picture.
-        let waits = lock(&self.shared.fresh).floats.is_some() && !self.shared.bell.is_over();
-        let (mut news, hand, painted, left) =
-            if waits { (News::default(), None, Duration::ZERO, true) } else { self.drawing_news() };
+        let (mut news, hand, painted, left) = self.drawing_news(false);
         news.textures = std::mem::take(&mut lock(&self.shared.panels).textures);
         (news, hand, painted, left)
     }
 
-    /// Without the pictures for the panels.
-    fn drawing_news(&mut self) -> (News, Option<Instant>, Duration, bool) {
+    /// Without the pictures for the panels. `all`: also what is a part of a change over.
+    fn drawing_news(&mut self, all: bool) -> (News, Option<Instant>, Duration, bool) {
         let mut fresh = lock(&self.shared.fresh);
+        // What came since `change_over` belongs together, and waits for the next picture. Nothing
+        // may come between looking and taking, or half of it would be seen for a moment.
+        if !all && fresh.floats.is_some() && !self.shared.bell.is_over() {
+            return (News::default(), None, Duration::ZERO, true);
+        }
         let mut patches = Vec::with_capacity(fresh.patches.len().min(MOST_PATCHES));
         while patches.len() < MOST_PATCHES
             && let Some(((part, [row, column]), patch)) = fresh.patches.pop_first()

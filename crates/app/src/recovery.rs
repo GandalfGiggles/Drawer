@@ -2,7 +2,8 @@
 //! something is unsaved. If Drawer or the computer crashes, the next Drawer finds it.
 //!
 //! Each running Drawer has a `.lock` file that it holds on to. If nobody holds one any more, its
-//! Drawer has crashed. Inside is where the drawing was saved last.
+//! Drawer has crashed. Inside is where the drawing was saved last, and after a zero how to tell
+//! whether somebody else has changed that file since then.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -27,6 +28,10 @@ pub struct Orphan {
     held: File,
     /// The file of the user, if there was one.
     pub original: Option<PathBuf>,
+    /// That file as the crashed Drawer knew it, if it did.
+    pub known: Option<Saved>,
+    /// Somebody has saved that file since then, so it holds newer work.
+    pub outdated: bool,
     pub age: Duration,
 }
 
@@ -53,12 +58,16 @@ impl Recovery {
         document: &Document,
         desk: &Desk,
         original: Option<&Path>,
+        known: Option<&Saved>,
     ) -> Result<(), String> {
-        let original = original.map(|path| path.to_string_lossy()).unwrap_or_default();
+        let mut text = original.map(|path| path.to_string_lossy()).unwrap_or_default().into_owned();
+        if let Some(known) = known {
+            text = format!("{text}\0{}", known.note());
+        }
         let mut note = || {
             self.held.set_len(0)?;
             self.held.seek(SeekFrom::Start(0))?;
-            self.held.write_all(original.as_bytes())
+            self.held.write_all(text.as_bytes())
         };
         note().map_err(|problem: std::io::Error| problem.to_string())?;
         let saved = project::save(document, desk, &self.drawing, self.saved.as_ref());
@@ -109,13 +118,24 @@ fn find_orphan(folder: &Path) -> Option<Orphan> {
             let _ = std::fs::remove_file(&lock);
             continue;
         };
-        let mut original = String::new();
-        let _ = held.read_to_string(&mut original);
+        let mut text = String::new();
+        let _ = held.read_to_string(&mut text);
+        let (original, note) = text.split_once('\0').unwrap_or((&text, ""));
         let original = (!original.is_empty()).then(|| PathBuf::from(original));
-        let age = about.modified().ok().and_then(|time| time.elapsed().ok()).unwrap_or_default();
+        let known = original.as_ref().and_then(|file| Saved::from_note(file, note));
+        let written = |file: &std::fs::Metadata| file.modified().ok();
+        let age = written(&about).and_then(|time| time.elapsed().ok()).unwrap_or_default();
+        // Looked at now, because opening either of them can touch it.
+        let theirs = original.as_ref().and_then(|file| std::fs::metadata(file).ok());
+        let both = theirs.as_ref().and_then(written).zip(written(&about));
+        let later = both.is_some_and(|(theirs, ours)| theirs > ours);
+        // A program that syncs folders can put a newer version there with an old time.
+        let same =
+            known.as_ref().zip(original.as_ref()).and_then(|(known, file)| known.is_at(file));
+        let outdated = same.map_or(later, |same| !same);
         // Older ones stay for the next start.
         if newest.as_ref().is_none_or(|newest| age < newest.age) {
-            newest = Some(Orphan { drawing, lock, held, original, age });
+            newest = Some(Orphan { drawing, lock, held, original, known, outdated, age });
         }
     }
     newest

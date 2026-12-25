@@ -16,6 +16,7 @@ use render::{Lifted, Part};
 
 use crate::cropping;
 use crate::edit::{Edit, can_paint};
+use crate::platform;
 use crate::shared::{Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
 
@@ -82,9 +83,11 @@ pub fn start(
     let (sender, jobs) = channel();
     let thread = std::thread::Builder::new().name("painter".to_owned()).spawn(move || {
         let _alarm = Alarm::new(&tell, "painter");
+        platform::hurry();
         let workers = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.unwrap_or_else(workers))
             .thread_name(|i| format!("painting {i}"))
+            .start_handler(|_| platform::hurry())
             .build()
             .expect("threads can be started");
         let document = Document::new(1, 1).expect("a possible size");
@@ -188,6 +191,9 @@ impl Painter {
                 if let Some(stroke) = &mut self.stroke {
                     stroke.add(point);
                     self.hand = Some(at);
+                } else {
+                    // Such as on a layer that is locked. The ring of the brush goes on.
+                    self.shared.bell.ring(Rung::More);
                 }
             }
             Job::Up { last, at } => {
@@ -206,10 +212,10 @@ impl Painter {
                 self.shared.refresh_panels();
             }
             Job::Undo => self.change(|painter| {
-                painter.history.undo(&mut painter.document);
+                painter.workers.install(|| painter.history.undo(&mut painter.document));
             }),
             Job::Redo => self.change(|painter| {
-                painter.history.redo(&mut painter.document);
+                painter.workers.install(|| painter.history.redo(&mut painter.document));
             }),
             Job::Edit(edit) => self.edit(edit),
             Job::Activate(id) => {
@@ -265,10 +271,14 @@ impl Painter {
         let Some(stroke) = &mut self.stroke else { return false };
         let begun = Instant::now();
         let patches = self.workers.install(|| stroke.draw(&mut self.document, &self.around));
+        let hand = self.hand.take();
         if patches.is_empty() {
+            // The line changes nothing there, but the ring of the brush has to follow the hand.
+            if hand.is_some() {
+                self.shared.bell.ring(Rung::More);
+            }
             return false;
         }
-        let hand = self.hand.take();
         let patches = patches.into_iter().map(|(i, patch)| (Part::Drawing, i, patch)).collect();
         self.hand_over(patches, hand, begun);
         true
@@ -282,7 +292,7 @@ impl Painter {
         if let Some(stroke) = self.stroke.take()
             && let Some(change) = stroke.into_change(&mut self.document)
         {
-            self.history.push(change);
+            self.workers.install(|| self.history.push(change));
             self.series = None;
         }
     }
@@ -320,7 +330,7 @@ impl Painter {
             if goes_on {
                 self.history.go_on();
             } else {
-                self.history.push(change);
+                self.workers.install(|| self.history.push(change));
             }
             self.series = series.map(|series| (series, now));
         }
@@ -439,7 +449,7 @@ impl Painter {
             let before = self.document.clone();
             self.workers.install(|| how(&floating.piece, &mut self.document));
             if let Some(change) = Change::between(&before, &self.document) {
-                self.history.push(change);
+                self.workers.install(|| self.history.push(change));
                 self.series = None;
             }
             self.waiting.retain(|(part, _)| *part == Part::Drawing);

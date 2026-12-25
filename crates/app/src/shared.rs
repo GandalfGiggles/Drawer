@@ -132,6 +132,14 @@ impl Show {
         !self.covered && (left..right).contains(&x) && (top..bottom).contains(&y)
     }
 
+    /// Whether the hand only clicked, and shook a little on the way between these places of the
+    /// drawing.
+    pub fn is_click(&self, from: [f64; 2], to: [f64; 2]) -> bool {
+        let view = self.motion.view();
+        let [from, to] = [from, to].map(|place| view.to_window(place, self.window()));
+        (to[0] - from[0]).hypot(to[1] - from[1]) < SHAKE * self.scale
+    }
+
     /// After the window or the panels changed.
     pub fn refit(&mut self) {
         if self.fitted {
@@ -231,6 +239,9 @@ pub struct Settings {
     /// Draws all the time, to measure. Otherwise Drawer rests when nothing changes.
     pub keep_drawing: bool,
 }
+
+/// How far the hand can move in a click, in points.
+const SHAKE: f64 = 4.0;
 
 pub const SMALLEST_BRUSH: f32 = 1.0;
 pub const BIGGEST_BRUSH: f32 = 2000.0;
@@ -335,6 +346,11 @@ pub enum Question {
     /// Which Drawer this is, where it keeps things, and whose work is in it.
     About {
         folder: String,
+    },
+    /// Somebody else had changed the file, so there are two now. These are their names.
+    TwoVersions {
+        yours: String,
+        other: String,
     },
     /// Something did not work.
     Problem(String),

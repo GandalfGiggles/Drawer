@@ -1,12 +1,22 @@
-//! Everything that is different on Windows is in this one file.
+//! Everything that is different on Windows is in this one file, and what a Mac does differently
+//! starts here: it is in `mac.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use input::Pen;
 use winit::error::EventLoopError;
+#[cfg(target_os = "macos")]
+use winit::event_loop::EventLoopProxy;
 use winit::event_loop::{EventLoop, EventLoopBuilder};
 use winit::window::{Window, WindowAttributes};
+
+#[cfg(target_os = "macos")]
+use crate::mac;
+#[cfg(target_os = "macos")]
+pub use crate::mac::{Scrolling, bring_forward, note_recent, remember_place, with_command};
+#[cfg(target_os = "macos")]
+use crate::studio::Message;
 
 /// What drawing tablets say, as soon as it arrives from the system.
 #[derive(Clone, Default)]
@@ -15,12 +25,15 @@ pub struct Tablet {
     /// fractions of a pixel. Windows itself moves the pointer only by whole pixels, which makes
     /// lines jagged.
     fine: Rc<Cell<Option<[f64; 2]>>>,
-    /// From tablets that say more, such as pressure. On a Mac nothing arrives here yet.
+    /// From tablets that say more, such as pressure.
     pen: Rc<RefCell<Vec<PenNews>>>,
+    /// A Mac says that with its mouse events: here is what goes with the one that is handled now.
+    #[cfg(target_os = "macos")]
+    stylus: Rc<Cell<mac::Stylus>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(windows), expect(dead_code, reason = "nothing reads pens there yet"))]
+#[cfg_attr(not(windows), expect(dead_code, reason = "only Windows sends them"))]
 pub enum PenNews {
     /// In pixels of the whole desktop, with fractions.
     At { desktop: [f64; 2], pen: Pen, touches: bool },
@@ -29,10 +42,9 @@ pub enum PenNews {
 }
 
 impl Tablet {
-    /// Makes a place from Windows, in pixels of the window, finer if the tablet knows better.
+    /// Makes a place from the system, in pixels of the window, finer if the tablet knows better.
     pub fn refine(&self, window: &Window, place: [f64; 2]) -> [f64; 2] {
-        // The middle of the pixel that Windows means.
-        let place = place.map(|v| v + 0.5);
+        let place = exact(place);
         let corner = window.inner_position().map(|corner| [corner.x, corner.y].map(f64::from));
         match (self.fine.get(), corner) {
             (Some(fine), Ok(corner)) => finer(place, [fine[0] - corner[0], fine[1] - corner[1]]),
@@ -44,6 +56,27 @@ impl Tablet {
     pub fn take_pen(&self) -> Vec<PenNews> {
         self.pen.take()
     }
+
+    /// The pen of the event that is handled now, and whether it touches. `None` is a mouse.
+    #[cfg(target_os = "macos")]
+    pub fn pen_now(&self) -> Option<(Pen, bool)> {
+        self.stylus.get().now()
+    }
+
+    /// The window lost the keyboard. Returns whether the tip was down: then that stroke is over.
+    #[cfg(target_os = "macos")]
+    pub fn lose_stroke(&self) -> bool {
+        let mut stylus = self.stylus.get();
+        let was_down = stylus.lose_stroke();
+        self.stylus.set(stylus);
+        was_down
+    }
+}
+
+/// Windows says which pixel, the middle of which is half a pixel further. A Mac says exactly
+/// where, with fractions.
+fn exact(place: [f64; 2]) -> [f64; 2] {
+    if cfg!(target_os = "macos") { place } else { place.map(|v| v + 0.5) }
 }
 
 /// The fine place only counts if it is about the same pixel. An ordinary mouse never sends one,
@@ -71,10 +104,33 @@ pub fn with_icon(window: WindowAttributes) -> WindowAttributes {
 
 pub fn event_loop<T: 'static>() -> Result<(EventLoop<T>, Tablet), EventLoopError> {
     let tablet = Tablet::default();
-    Ok((builder(&tablet).build()?, tablet))
+    let event_loop = builder(&tablet).build()?;
+    #[cfg(target_os = "macos")]
+    mac::watch_pens(Rc::clone(&tablet.stylus));
+    Ok((event_loop, tablet))
 }
 
-#[cfg_attr(not(windows), expect(unused_variables, reason = "nothing reads tablets there yet"))]
+/// Answers when the system wants to end the program, and passes on the files that it opens.
+/// Returns where to say whether unsaved work would be lost.
+#[cfg(target_os = "macos")]
+pub fn listen_to_system(proxy: &EventLoopProxy<Message>) -> Rc<Cell<bool>> {
+    mac::repeat_held_letters();
+    let at_risk = Rc::new(Cell::new(false));
+    let (asked, quit, open) = (Rc::clone(&at_risk), proxy.clone(), proxy.clone());
+    mac::listen(
+        move || {
+            if asked.get() {
+                // The question about unsaved work comes first.
+                drop(quit.send_event(Message::Quit));
+            }
+            !asked.get()
+        },
+        move |file| drop(open.send_event(Message::OpenThis(file))),
+    );
+    at_risk
+}
+
+#[cfg_attr(not(windows), expect(unused_variables, reason = "only Windows reads them here"))]
 fn builder<T: 'static>(tablet: &Tablet) -> EventLoopBuilder<T> {
     #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows changes it"))]
     let mut builder = EventLoop::with_user_event();
@@ -103,8 +159,34 @@ fn builder<T: 'static>(tablet: &Tablet) -> EventLoopBuilder<T> {
 pub fn prepare(window: &Window) {
     #[cfg(windows)]
     windows::prepare(window);
+    // The menu of winit is there by now.
+    #[cfg(target_os = "macos")]
+    mac::add_window_menu();
     #[cfg(not(windows))]
     let _ = window;
+}
+
+/// The window goes to where it can get its first picture, without being seen.
+pub fn appear_unseen(window: &Window) {
+    #[cfg(target_os = "macos")]
+    mac::appear_unseen(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+/// The window has its first picture.
+pub fn appear(window: &Window) {
+    #[cfg(target_os = "macos")]
+    mac::appear(window);
+    #[cfg(not(target_os = "macos"))]
+    window.set_visible(true);
+}
+
+/// For a thread that the hand waits for. When a Mac is busy, it lets other programs go first
+/// unless a thread says this. Windows runs all threads as they are.
+pub fn hurry() {
+    #[cfg(target_os = "macos")]
+    mac::hurry();
 }
 
 #[cfg(windows)]
@@ -335,6 +417,12 @@ mod tests {
     fn a_fine_place_counts_only_nearby() {
         assert_eq!(finer([100.5, 50.5], [100.13, 50.9]), [100.13, 50.9]);
         assert_eq!(finer([100.5, 50.5], [103.0, 50.9]), [100.5, 50.5]);
+    }
+
+    #[test]
+    fn a_place_of_windows_is_the_middle_of_its_pixel_and_one_of_a_mac_stays() {
+        let expected = if cfg!(target_os = "macos") { [100.25, 50.0] } else { [100.75, 50.5] };
+        assert_eq!(exact([100.25, 50.0]), expected);
     }
 
     #[cfg(windows)]

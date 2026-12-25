@@ -9,7 +9,7 @@ use render::FrameRate;
 
 use crate::shared::Tool;
 
-const LONGEST_TEST: u64 = 60;
+pub const LONGEST_TEST: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -90,6 +90,8 @@ impl Options {
                 "--adjust" => options.tool = Tool::Adjust,
                 "--canvas" => options.canvas = size(name, &value()?)?,
                 _ if name.starts_with("--") => return Err(format!("don't know {name}")),
+                // Old versions of macOS add the number of the process when they open an app.
+                _ if cfg!(target_os = "macos") && name.starts_with("-psn_") => {}
                 _ => options.open = Some(word.into()),
             }
         }
@@ -132,6 +134,12 @@ mod tests {
         assert_eq!(parse(&[]).unwrap(), Options::default());
         let options = parse(&["my cat.drawer"]).unwrap();
         assert_eq!(options.open, Some(PathBuf::from("my cat.drawer")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_number_of_an_old_mac_is_not_taken_for_a_drawing() {
+        assert_eq!(parse(&["-psn_0_12345"]).unwrap(), Options::default());
     }
 
     #[test]

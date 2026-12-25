@@ -11,8 +11,9 @@ use std::time::Instant;
 use brush::{Brush, Kind, Recipe};
 use canvas::{Adjust, Document, Join, MAX_SIDE, Placement, Tile, View};
 use input::{Pen, SpeedPressure, StrokePoint, feel};
-use project::{Desk, EXTENSION};
+use project::{Desk, EXTENSION, Saved};
 use render::Lifted;
+use winit::event::TouchPhase;
 
 use crate::cropping::{self, Frame};
 use crate::edit::Edit;
@@ -21,12 +22,14 @@ use crate::options::Options;
 use crate::painter::{self, Job};
 use crate::placing::{self, Grip};
 use crate::remember;
-use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, Tool, lock};
+use crate::shared::{BIGGEST_BRUSH, Question, Rung, SMALLEST_BRUSH, Shared, Show, Tool, lock};
 use crate::shelf::{self, OwnBrush};
 
 /// One step of the wheel.
 const ZOOM_STEP: f64 = 1.2;
 const TURN_STEP: f64 = std::f64::consts::PI / 12.0;
+/// Two fingers that zoom or turn do as much as one step of the wheel after so many points.
+const POINTS_PER_STEP: f64 = 50.0;
 
 /// Sends news to the window thread.
 pub type Tell = Arc<dyn Fn(Message) + Send + Sync>;
@@ -39,9 +42,13 @@ pub enum Message {
         actions: Vec<Action>,
     },
     Saved {
+        /// As in the job.
+        drawing: u64,
+        /// Where the drawing is now. On a Mac it could have been moved since the last time.
         path: PathBuf,
         state: u64,
-        result: Result<(), String>,
+        /// Somebody else had changed the file, and this is where their version is now.
+        result: Result<Option<PathBuf>, String>,
     },
     CopySaved {
         path: PathBuf,
@@ -49,7 +56,8 @@ pub enum Message {
     },
     Opened {
         path: PathBuf,
-        result: Result<(Box<Document>, Desk), String>,
+        /// The last one is for the next save.
+        result: Result<(Box<Document>, Desk, Box<Saved>), String>,
     },
     Exported {
         path: PathBuf,
@@ -80,10 +88,20 @@ pub enum Message {
     },
     Restored {
         original: Option<PathBuf>,
+        /// Somebody has saved the original since then.
+        outdated: bool,
+        /// The original as it was then, for the next save.
+        known: Option<Box<Saved>>,
         result: Result<(Box<Document>, Desk), String>,
     },
     /// A test moves the hand.
     Hand(Hand, Instant),
+    /// A Mac wants to end the program, and something could be lost.
+    #[cfg(target_os = "macos")]
+    Quit,
+    /// A Mac opens this file, such as after a double click in Finder.
+    #[cfg(target_os = "macos")]
+    OpenThis(PathBuf),
     /// Drawer can't go on, or a test is over.
     Stop(Result<(), String>),
 }
@@ -210,6 +228,50 @@ pub struct Held {
     pub alt: bool,
 }
 
+/// What two scrolling fingers do with the drawing.
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Move,
+    Zoom,
+    Turn,
+}
+
+/// A gesture of the fingers on a trackpad.
+#[derive(Clone, Copy)]
+struct Gesture {
+    /// It began over the drawing while the hand did nothing else, so it may move the drawing.
+    drawing: bool,
+    /// It turned the drawing, which then becomes straight if it is nearly so at the end.
+    turned: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Swipe {
+    gesture: Gesture,
+    does: Does,
+    /// The fingers are still on the trackpad.
+    down: bool,
+}
+
+/// What the fingers on a trackpad of a Mac do right now.
+#[derive(Default)]
+struct Trackpad {
+    /// The latest scroll. The system goes on with it by itself after the fingers are gone.
+    swipe: Option<Swipe>,
+    pinch: Option<Gesture>,
+    turn: Option<Gesture>,
+}
+
+impl Trackpad {
+    /// Something else begins. Nothing that is going on moves the drawing any more.
+    fn stop(&mut self) {
+        let swipe = self.swipe.as_mut().map(|swipe| &mut swipe.gesture);
+        for gesture in [swipe, self.pinch.as_mut(), self.turn.as_mut()].into_iter().flatten() {
+            gesture.drawing = false;
+        }
+    }
+}
+
 pub struct Studio {
     pub shared: Arc<Shared>,
     painter: Sender<Job>,
@@ -223,6 +285,7 @@ pub struct Studio {
     /// The pen, if it is one that points now.
     pen: Option<Pen>,
     pen_touches: bool,
+    trackpad: Trackpad,
     /// The settings as they are in their file.
     remembered: String,
     /// The brushes of the user as they are in their files.
@@ -242,13 +305,34 @@ pub struct Studio {
     changes: u64,
     /// Whether anything was done with this drawing since it was opened or made.
     touched: bool,
+    /// How many of those jobs there were when another file was asked for.
+    asked_at: u64,
     /// The state of the drawing that is in the file.
     saved_state: u64,
+    /// Counts the drawings. News about an earlier one says nothing about this one.
+    drawing: u64,
     saving: bool,
+    /// A save was asked for while one was under way, or a place for it was chosen. It waits: the
+    /// drawing can have another name by now, which only the running save finds out.
+    again: bool,
+    chosen: Option<PathBuf>,
     /// The state of the drawing that is in the recovery file.
     autosaved: Option<u64>,
     then: Option<Then>,
     wishes: VecDeque<Wish>,
+    /// A window of the system is open, or Drawer closes.
+    choosing: bool,
+    /// Drawings that came while something was asked about the one that is here.
+    arrived: Vec<Message>,
+    /// A file that a Mac asked to open, until it can.
+    #[cfg(target_os = "macos")]
+    waiting: Option<PathBuf>,
+    /// The last file that a Mac asked to open.
+    #[cfg(target_os = "macos")]
+    from_mac: Option<PathBuf>,
+    /// The drawing that a crash left behind is on its way.
+    #[cfg(target_os = "macos")]
+    restoring: bool,
 }
 
 impl Studio {
@@ -267,6 +351,7 @@ impl Studio {
             hold: Hold::Nothing,
             pen: None,
             pen_touches: false,
+            trackpad: Trackpad::default(),
             remembered: String::new(),
             kept: Vec::new(),
             button: Button::Left,
@@ -282,11 +367,23 @@ impl Studio {
             paper: true,
             changes: 0,
             touched: false,
+            asked_at: 0,
             saved_state: 0,
+            drawing: 0,
             saving: false,
+            again: false,
+            chosen: None,
             autosaved: None,
             then: None,
             wishes: VecDeque::new(),
+            choosing: false,
+            arrived: Vec::new(),
+            #[cfg(target_os = "macos")]
+            waiting: None,
+            #[cfg(target_os = "macos")]
+            from_mac: None,
+            #[cfg(target_os = "macos")]
+            restoring: false,
         };
         studio.remembered = remember::write(&lock(&studio.shared.settings));
         studio.kept.clone_from(&lock(&studio.shared.shelf));
@@ -297,8 +394,40 @@ impl Studio {
         studio
     }
 
+    /// All but the last one open a window of the system, whose answer is heard as a message. There
+    /// is only one of them at a time.
     pub fn wish(&mut self) -> Option<Wish> {
-        self.wishes.pop_front()
+        while let Some(wish) = self.wishes.pop_front() {
+            if !std::mem::replace(&mut self.choosing, true) || wish == Wish::Close {
+                return Some(wish);
+            }
+        }
+        None
+    }
+
+    /// Whether a window of the system asks for a file.
+    #[cfg(target_os = "macos")]
+    pub fn is_choosing(&self) -> bool {
+        self.choosing
+    }
+
+    /// Something is asked about the drawing that is here. The answer must not go to another one
+    /// that took its place meanwhile. And once Drawer closes, nothing may come any more.
+    fn is_asking(&self) -> bool {
+        use Question::{Export, Resize, Unsaved};
+        let question = &lock(&self.shared.status).question;
+        self.choosing
+            || !self.wishes.is_empty()
+            || matches!(question, Some(Unsaved | Resize(_) | Export))
+    }
+
+    /// Those that had to wait for an answer.
+    fn let_in(&mut self) {
+        if !self.arrived.is_empty() && !self.is_asking() {
+            for message in std::mem::take(&mut self.arrived) {
+                self.hear(message);
+            }
+        }
     }
 
     pub fn title(&self) -> String {
@@ -320,6 +449,14 @@ impl Studio {
         // Whatever is not painted yet counts too.
         let painted = status.finished == self.changes;
         self.touched && !(painted && status.state == self.saved_state)
+    }
+
+    /// A file that was asked for has been read. It can't take the place of this drawing while a
+    /// save is under way, which would leave it the name of the old one, or if something was done
+    /// meanwhile that is in no file. Reading a big file takes a while.
+    fn has_to_wait(&self) -> bool {
+        let busy = matches!(self.hold, Hold::Drawing(_)) || self.changes != self.asked_at;
+        self.saving || self.tool().has_end() || busy && self.is_unsaved()
     }
 
     /// Lets everything finish that was begun, such as a save.
@@ -379,6 +516,29 @@ impl Studio {
         touched
     }
 
+    /// The tip came off where the window heard no place of the pen, such as outside of it.
+    #[cfg(target_os = "macos")]
+    pub fn pen_lifted(&mut self, at: Instant) {
+        if std::mem::take(&mut self.pen_touches) {
+            self.button_up(Button::Left, at);
+        }
+    }
+
+    /// The pointer left the window. A drag or a pen that touches goes on, a pen above the tablet
+    /// is gone. Returns whether the panels have to know.
+    #[cfg(target_os = "macos")]
+    pub fn pointer_left(&mut self, at: Instant) -> bool {
+        // The panels must not hear of a drag that leaves: egui-winit drops the news that a button
+        // came up while it has no place for the pointer, and they would take it as still down.
+        if self.is_busy() {
+            return false;
+        }
+        if !self.pen_touches {
+            self.pen_gone(at);
+        }
+        true
+    }
+
     /// The mouse moved, or left. While a pen is there, only the pen counts.
     pub fn mouse(&mut self, place: Option<[f64; 2]>, at: Instant) {
         if self.pen_touches || (self.pen.is_some() && place.is_none()) {
@@ -431,7 +591,10 @@ impl Studio {
             }
             Hold::Cropping(old, grip, from) => {
                 let to = show.motion.view().to_canvas(place, window);
-                show.crop = Some(cropping::moved(*old, *grip, *from, to, show.size));
+                // Nobody wants a new box of one pixel.
+                let click = *grip == Grip::Outside && show.is_click(*from, to);
+                let new = cropping::moved(*old, *grip, *from, to, show.size);
+                show.crop = Some(if click { *old } else { new });
             }
             Hold::Moving => {
                 if let Some(before) = before {
@@ -456,6 +619,8 @@ impl Studio {
 
     /// Returns whether the click was for the drawing. Otherwise it was for the panels.
     pub fn button_down(&mut self, button: Button, at: Instant) -> bool {
+        // Also a click on the panels ends what the fingers on a trackpad still do.
+        self.trackpad.stop();
         let mut show = lock(&self.shared.show);
         let Some(place) = show.pointer.filter(|&place| show.over_canvas(place)) else {
             return false;
@@ -572,7 +737,13 @@ impl Studio {
         }
         if let Hold::Selecting(join) = self.hold {
             self.hold = Hold::Nothing;
-            let corners = std::mem::take(&mut lock(&self.shared.show).outline);
+            let mut show = lock(&self.shared.show);
+            let mut corners = std::mem::take(&mut show.outline);
+            // A click selects nothing, not a few pixels. The brush would seem to be broken.
+            if corners.iter().all(|&corner| show.is_click(corners[0], corner)) {
+                corners.clear();
+            }
+            drop(show);
             self.change(Job::Edit(Edit::Select { corners, join }));
         }
         let firmness = lock(&self.shared.settings).firmness;
@@ -614,6 +785,156 @@ impl Studio {
         drop(show);
         self.shared.bell.ring(Rung::More);
         self.shared.refresh_panels();
+    }
+
+    // Two fingers on a trackpad of a Mac. A gesture belongs to where it began: over the panels,
+    // and while the hand does something with the drawing, none of them moves the drawing.
+
+    /// Two fingers scrolled by so many pixels of the window, and the drawing follows at once and
+    /// exactly as far. With `Cmd` they zoom, with `Shift` they turn. `momentum`: they are gone,
+    /// and the system goes on by itself.
+    pub fn swipe(
+        &mut self,
+        by: [f64; 2],
+        phase: TouchPhase,
+        momentum: bool,
+        command: bool,
+        at: Instant,
+    ) {
+        let does = match (self.held.shift, command) {
+            (true, _) => Does::Turn,
+            (_, true) => Does::Zoom,
+            _ => Does::Move,
+        };
+        let mut swipe = match self.trackpad.swipe {
+            // The system goes on with the same gesture, which does the same.
+            Some(swipe) if momentum => swipe,
+            None if momentum => return,
+            Some(swipe) if swipe.down && phase != TouchPhase::Started => Swipe { does, ..swipe },
+            // The fingers come down. Some things scroll without ever saying so, and count from
+            // where the pointer is each time.
+            _ => Swipe { gesture: self.begin(), does, down: phase == TouchPhase::Started },
+        };
+        if swipe.gesture.drawing {
+            swipe.gesture.turned |= self.follow(swipe.does, by);
+        }
+        if is_over(phase) {
+            swipe.down &= momentum;
+            if swipe.gesture.drawing && swipe.gesture.turned {
+                self.straighten(at);
+            }
+        }
+        self.trackpad.swipe = Some(swipe);
+    }
+
+    /// Two fingers that pinch: the drawing gets `1 + by` times as big at the pointer.
+    pub fn pinch(&mut self, by: f64, phase: TouchPhase) {
+        let pinch = self.trackpad.pinch.filter(|_| phase != TouchPhase::Started);
+        let pinch = pinch.unwrap_or_else(|| self.begin());
+        let times = 1.0 + by;
+        // winit says that it can be not a number.
+        if pinch.drawing && times.is_finite() && times > 0.0 && times != 1.0 {
+            self.with_fingers(|show, place| {
+                let window = show.window();
+                show.motion.fingers([0.0; 2], times, place, window);
+            });
+        }
+        self.trackpad.pinch = (!is_over(phase)).then_some(pinch);
+    }
+
+    /// Two fingers that turn by so many degrees, counterclockwise as a Mac counts them. The
+    /// drawing turns with them around the pointer.
+    pub fn rotate(&mut self, degrees: f64, phase: TouchPhase, at: Instant) {
+        let turn = self.trackpad.turn.filter(|_| phase != TouchPhase::Started);
+        let mut turn = turn.unwrap_or_else(|| self.begin());
+        if turn.drawing && degrees.is_finite() && degrees != 0.0 {
+            // The angle of a view goes clockwise.
+            turn.turned |= self.with_fingers(|show, place| {
+                let window = show.window();
+                show.motion.twist(-degrees.to_radians(), place, window);
+            });
+        }
+        if is_over(phase) && turn.drawing && turn.turned {
+            self.straighten(at);
+        }
+        self.trackpad.turn = (!is_over(phase)).then_some(turn);
+    }
+
+    /// A double tap with two fingers shows the whole drawing, and if it is all there already,
+    /// 100% where the pointer is.
+    pub fn double_tap(&mut self, at: Instant) {
+        if !self.begin().drawing {
+            return;
+        }
+        let mut show = lock(&self.shared.show);
+        let Some(place) = show.pointer else { return };
+        if !show.fitted {
+            drop(show);
+            self.change_view(&Action::Fit);
+            return;
+        }
+        full_size(&mut show, place, at);
+        show.fitted = false;
+        drop(show);
+        self.shared.bell.ring(Rung::More);
+        self.shared.refresh_panels();
+    }
+
+    /// A gesture that begins now.
+    fn begin(&self) -> Gesture {
+        let show = lock(&self.shared.show);
+        let over = show.pointer.is_some_and(|place| show.over_canvas(place));
+        Gesture { drawing: over && !self.is_busy(), turned: false }
+    }
+
+    /// Does with the drawing what scrolling fingers say. Returns whether it turned it.
+    fn follow(&self, does: Does, [x, y]: [f64; 2]) -> bool {
+        let (slide, steps) = match does {
+            Does::Move => ([x, y], 0.0),
+            Does::Zoom => ([0.0; 2], y),
+            // With `Shift`, a Mac may say that the fingers went sideways.
+            Does::Turn => ([0.0; 2], x + y),
+        };
+        // Resting fingers change nothing, not even whether the drawing fills the window.
+        if !(x.is_finite() && y.is_finite()) || (slide == [0.0; 2] && steps == 0.0) {
+            return false;
+        }
+        let done = self.with_fingers(|show, place| {
+            let steps = steps / show.scale / POINTS_PER_STEP;
+            let window = show.window();
+            if does == Does::Turn {
+                show.motion.twist(-steps * TURN_STEP, place, window);
+            } else {
+                show.motion.fingers(slide, ZOOM_STEP.powf(steps), place, window);
+            }
+        });
+        done && does == Does::Turn
+    }
+
+    /// Changes the view at once, if the pointer is over the drawing and the hand does nothing
+    /// else. Returns whether it did.
+    fn with_fingers(&self, change: impl FnOnce(&mut Show, [f64; 2])) -> bool {
+        let mut show = lock(&self.shared.show);
+        let Some(place) = show.pointer.filter(|&place| show.over_canvas(place)) else {
+            return false;
+        };
+        if self.is_busy() {
+            return false;
+        }
+        change(&mut show, place);
+        show.fitted = false;
+        drop(show);
+        self.shared.bell.ring(Rung::More);
+        self.shared.refresh_panels();
+        true
+    }
+
+    /// The fingers stopped turning.
+    fn straighten(&self, at: Instant) {
+        self.with_fingers(|show, place| {
+            let window = show.window();
+            show.motion.straighten(place, window, at);
+        });
     }
 
     // Actions
@@ -850,9 +1171,30 @@ impl Studio {
         self.leave(Then::OpenThis(path));
     }
 
+    /// Opens the file that a Mac asked for, as soon as nothing else comes first.
+    #[cfg(target_os = "macos")]
+    pub fn open_waiting(&mut self) {
+        if self.waiting.is_none() || self.restoring || self.choosing || self.is_busy() {
+            return;
+        }
+        // The question about unsaved work asks about this file too. Others come first.
+        if matches!(lock(&self.shared.status).question, None | Some(Question::Unsaved))
+            && let Some(file) = self.waiting.take()
+        {
+            self.from_mac = Some(file.clone());
+            self.open_this(file);
+        }
+    }
+
+    /// Whether something could be lost if the program ended now. Doubt counts.
+    #[cfg(target_os = "macos")]
+    pub fn at_risk(&self) -> bool {
+        self.saving || self.is_unsaved() || self.tool().has_end()
+    }
+
     /// A file was dropped into the window. A picture becomes a layer, unless nothing is there yet.
     pub fn dropped(&mut self, path: PathBuf) {
-        if lock(&self.shared.status).question.is_some() {
+        if self.choosing || lock(&self.shared.status).question.is_some() {
             return;
         }
         let drawing = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION));
@@ -888,17 +1230,15 @@ impl Studio {
         if !matches!(self.hold, Hold::Nothing) {
             return;
         }
+        // What the system goes on with would push the view away again.
+        self.trackpad.stop();
         let (now, window, around) = (Instant::now(), show.window(), middle(show.region));
         match action {
             Action::Fit => {
                 let view = crate::motion::fit(show.size, show.region, window);
                 show.motion.glide(view, now);
             }
-            Action::FullSize => {
-                let place = show.motion.view().to_canvas(around, window);
-                let view = View { zoom: 1.0, angle: 0.0, middle: place };
-                show.motion.glide(view.holding(place, around, window), now);
-            }
+            Action::FullSize => full_size(&mut show, around, now),
             Action::ZoomIn => show.motion.zoom_by(ZOOM_STEP * ZOOM_STEP, around, window, now),
             _ => show.motion.zoom_by(1.0 / (ZOOM_STEP * ZOOM_STEP), around, window, now),
         }
@@ -979,14 +1319,24 @@ impl Studio {
         if !self.is_unsaved() {
             return self.clear_recovery();
         }
-        let state = lock(&self.shared.status).state;
+        let status = lock(&self.shared.status);
+        let (state, painted) = (status.state, status.finished == self.changes);
+        drop(status);
         if self.autosaved != Some(state) {
-            self.autosaved = Some(state);
+            // What is not painted yet will be in the file, but not in this state.
+            let exact = painted && !self.is_half_done();
+            self.autosaved = Some(if exact { state } else { u64::MAX });
             let (files, desk, original) = (self.files.clone(), self.desk(), self.path.clone());
             self.copy(move |document, _| {
                 let _ = files.send(FileJob::Recover { document, desk, original });
             });
         }
+    }
+
+    /// A line that is still being drawn is only partly in a file that is written now, so what is
+    /// in that file is no state of the drawing. Undoing the line must not make it count as saved.
+    fn is_half_done(&self) -> bool {
+        matches!(self.hold, Hold::Drawing(_))
     }
 
     fn clear_recovery(&mut self) {
@@ -1032,12 +1382,14 @@ impl Studio {
             }
             Then::Open => self.wishes.push_back(Wish::AskWhatToOpen),
             Then::OpenThis(path) => {
+                self.asked_at = self.changes;
                 let _ = self.files.send(FileJob::Open { path, desk: self.desk() });
             }
         }
     }
 
     fn answer(&mut self, answer: Answer) {
+        let question = lock(&self.shared.status).question.take();
         self.ask(None);
         match answer {
             Answer::Save => self.save(),
@@ -1046,8 +1398,21 @@ impl Studio {
                     self.go_on(then);
                 }
             }
+            // That was no question. What was asked for goes on.
+            Answer::Cancel if matches!(question, Some(Question::TwoVersions { .. })) => {
+                if let Some(then) = self.then.take() {
+                    self.leave(then);
+                }
+            }
             Answer::Cancel => self.then = None,
             Answer::Restore => {
+                // The restored drawing comes first. A file that the Mac opened already is opened
+                // again after it, so that neither of them is lost.
+                #[cfg(target_os = "macos")]
+                {
+                    self.restoring = true;
+                    self.waiting = self.waiting.take().or_else(|| self.from_mac.clone());
+                }
                 let _ = self.files.send(FileJob::Restore { desk: self.desk() });
             }
             Answer::Delete => {
@@ -1069,6 +1434,9 @@ impl Studio {
                         "A drawing can be 1 to {most} pixels wide and high."
                     ))));
                 } else {
+                    // A picture that arrived after the size was asked for is in the hand. The
+                    // painter can't give another size to the drawing under it.
+                    self.end_tool();
                     self.change(Job::Edit(Edit::Resize(size)));
                 }
             }
@@ -1077,7 +1445,6 @@ impl Studio {
                 match Document::new(width, height) {
                     Ok(document) if width <= most && height <= most => {
                         self.start(Box::new(document), None);
-                        let _ = self.files.send(FileJob::Forget);
                     }
                     _ => self.ask(Some(Question::Problem(format!(
                         "A drawing can be 1 to {most} pixels wide and high."
@@ -1085,12 +1452,16 @@ impl Studio {
                 }
             }
         }
+        self.let_in();
     }
 
     fn save(&mut self) {
-        match self.path.clone() {
-            Some(path) => self.save_to(path),
-            None => self.ask_where_to_save(),
+        if self.saving {
+            self.again = true;
+        } else if let Some(path) = self.path.clone() {
+            self.save_to(path, false);
+        } else {
+            self.ask_where_to_save();
         }
     }
 
@@ -1108,11 +1479,15 @@ impl Studio {
         self.wishes.push_back(Wish::AskWhereToSave { name });
     }
 
-    fn save_to(&mut self, path: PathBuf) {
+    /// `chosen`: the user just picked this place in the window of the system, and gets exactly
+    /// that. Otherwise the drawing goes to its file, wherever that is by now.
+    fn save_to(&mut self, path: PathBuf, chosen: bool) {
         self.saving = true;
-        let (files, desk) = (self.files.clone(), self.desk());
+        let (files, drawing) = (self.files.clone(), self.drawing);
+        let (desk, half) = (self.desk(), self.is_half_done());
         self.copy(move |document, state| {
-            let _ = files.send(FileJob::Save { document, state, desk, path });
+            let state = if half { u64::MAX } else { state };
+            let _ = files.send(FileJob::Save { drawing, document, state, desk, path, chosen });
         });
     }
 
@@ -1142,6 +1517,8 @@ impl Studio {
         }
         drop(settings);
         self.hold = Hold::Nothing;
+        // A gesture belongs to the drawing that it began on.
+        self.trackpad.stop();
         let mut show = lock(&self.shared.show);
         (show.lifted, show.crop) = (None, None);
         show.size = [document.width(), document.height()];
@@ -1169,6 +1546,10 @@ impl Studio {
             settings.brush = Brush { size, opacity, color, ..settings.brush };
         }
         self.clear_recovery();
+        // What the files thread knows is about the file of the drawing before.
+        let _ = self.files.send(FileJob::Forget);
+        self.drawing += 1;
+        (self.saving, self.again, self.chosen) = (false, false, None);
         (self.path, self.called, self.exported) = (None, None, None);
         self.saved_state = 0;
         self.then = None;
@@ -1178,37 +1559,75 @@ impl Studio {
     }
 
     fn cant_open(&mut self, path: &Path, problem: &str) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name_of(path);
         self.ask(Some(Question::Problem(format!("Can't open {name}: {problem}."))));
+    }
+
+    fn not_saved(&mut self, problem: &str) {
+        let text = format!("The drawing could not be saved: {problem}.");
+        self.ask(Some(Question::Problem(text)));
     }
 
     /// News from another thread.
     pub fn hear(&mut self, message: Message) {
+        // "Create" asks nothing any more, and it would throw away what the crash left.
+        let too_early = matches!(message, Message::Restored { .. })
+            && matches!(lock(&self.shared.status).question, Some(Question::NewSize(_)));
+        if brings_a_drawing(&message) && self.is_asking() || too_early {
+            return self.arrived.push(message);
+        }
+        use Message::{ExportTo, OpenFrom, PlaceFrom, SaveTo};
+        if matches!(message, SaveTo(_) | ExportTo(_) | OpenFrom(_) | PlaceFrom(_)) {
+            self.choosing = false;
+        }
         match message {
-            Message::Saved { path, state, result } => {
+            // The one that it is about is not here any more.
+            Message::Saved { drawing, result, .. } if drawing != self.drawing => {
+                if let Err(problem) = result {
+                    self.not_saved(&problem);
+                }
+            }
+            Message::Saved { path, state, result, .. } => {
                 self.saving = false;
                 match result {
-                    Ok(()) => {
+                    Ok(other) => {
+                        let two = other.map(|other| Question::TwoVersions {
+                            yours: name_of(&path),
+                            other: name_of(&other),
+                        });
                         self.path = Some(path);
                         self.saved_state = state;
                         self.clear_recovery();
+                        // What was drawn during the save is not in it.
+                        self.autosave();
                         self.shared.note("Saved");
-                        if let Some(then) = self.then.take() {
+                        let again = std::mem::take(&mut self.again);
+                        if let Some(chosen) = self.chosen.take() {
+                            self.save_to(chosen, true);
+                        } else if again && self.is_unsaved() {
+                            self.save();
+                        }
+                        if two.is_some() {
+                            // The rest goes on after that.
+                            self.ask(two);
+                        } else if let Some(then) = self.then.take() {
                             // Something could have been drawn in the meantime.
                             self.leave(then);
                         }
                     }
                     Err(problem) => {
-                        self.then = None;
-                        self.ask(Some(Question::Problem(format!(
-                            "The drawing could not be saved: {problem}."
-                        ))));
+                        (self.then, self.again) = (None, false);
+                        self.not_saved(&problem);
+                        // Another place can still work.
+                        if let Some(chosen) = self.chosen.take() {
+                            self.save_to(chosen, true);
+                        }
                     }
                 }
             }
             Message::CopySaved { path, result } => match result {
                 Ok(()) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = name_of(&path);
                     self.shared.note(format!("Saved a copy: {name}"));
                 }
                 Err(problem) => self.ask(Some(Question::Problem(format!(
@@ -1217,7 +1636,7 @@ impl Studio {
             },
             Message::Exported { path, result } => match result {
                 Ok(()) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = name_of(&path);
                     self.shared.note(format!("Exported {name}"));
                 }
                 Err(problem) => {
@@ -1228,21 +1647,34 @@ impl Studio {
                 }
             },
             Message::Opened { path, result } => match result {
-                Ok((document, _)) if document.width().max(document.height()) > self.max_side => {
-                    let _ = self.files.send(FileJob::Forget);
+                Ok((document, ..)) if document.width().max(document.height()) > self.max_side => {
                     self.ask(Some(Question::Problem(
                         "The drawing is too big for the graphics of this computer.".to_owned(),
                     )));
                 }
-                Ok((document, desk)) => {
+                // Once that is settled it is read again, unless something newer waits already.
+                Ok(_) if self.has_to_wait() => {
+                    if self.then.is_none() {
+                        self.open_this(path);
+                    }
+                }
+                Ok((document, desk, saved)) => {
                     // Without a view of its own it fills the window.
                     self.start(document, Some(desk));
+                    let _ = self.files.send(FileJob::Known(saved));
                     self.path = Some(path);
                     self.shared.refresh_panels();
                 }
                 Err(problem) => self.cant_open(&path, &problem),
             },
-            Message::SaveTo(Some(path)) => self.save_to(files::with_ending(path, EXTENSION)),
+            Message::SaveTo(Some(path)) => {
+                let path = files::with_ending(path, EXTENSION);
+                if self.saving {
+                    self.chosen = Some(path);
+                } else {
+                    self.save_to(path, true);
+                }
+            }
             // Then whatever comes next must not happen either.
             Message::SaveTo(None) => self.then = None,
             Message::ExportTo(Some(path)) => {
@@ -1258,6 +1690,11 @@ impl Studio {
                     self.ask(Some(Question::Problem(
                         "The picture is too big for the graphics of this computer.".to_owned(),
                     )));
+                }
+                Ok(_) if self.has_to_wait() => {
+                    if self.then.is_none() {
+                        self.open_this(path);
+                    }
                 }
                 Ok(picture) => {
                     self.start(picture, None);
@@ -1287,7 +1724,9 @@ impl Studio {
                 self.shared.note(format!("Your brushes can't be saved: {problem}"));
             }
             Message::Recovered(Err(problem)) => {
-                self.autosaved = None;
+                // It is tried again. What was written before can still be there, and has to go
+                // when another drawing comes.
+                self.autosaved = Some(u64::MAX);
                 self.shared.note(format!("Autosave does not work: {problem}"));
             }
             // If somebody draws already, it is offered at the next start.
@@ -1296,22 +1735,67 @@ impl Studio {
                     self.ask(Some(Question::Recover { name, minutes }));
                 }
             }
-            Message::Restored { original, result } => match result {
-                Ok((document, desk)) => {
-                    self.start(document, Some(desk));
-                    self.path = original;
-                    // It is in no file of the user yet.
-                    (self.touched, self.saved_state) = (true, u64::MAX);
-                    self.autosave();
-                    self.shared.refresh_panels();
+            Message::Restored { original, outdated, known, result } => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.restoring = false;
                 }
-                Err(problem) => {
-                    self.ask(Some(Question::Problem(format!("It can't be restored: {problem}."))));
+                match result {
+                    // It must not take the place of what was drawn since the answer.
+                    Ok(_) if self.is_unsaved() => {
+                        self.ask(Some(Question::Problem(
+                            "You had begun to draw already. The drawing from before is safe: \
+                             Drawer offers it again at its next start."
+                                .to_owned(),
+                        )));
+                    }
+                    Ok((document, desk)) => {
+                        self.start(document, Some(desk));
+                        if outdated {
+                            // Cmd+S asks where to, so the newer work stays unless the user
+                            // says otherwise. The name is offered again.
+                            self.called = original.as_deref().map(stem);
+                        } else {
+                            self.path = original;
+                            if let Some(known) = known {
+                                let _ = self.files.send(FileJob::Known(known));
+                            }
+                        }
+                        // It is in no file of the user yet.
+                        (self.touched, self.saved_state) = (true, u64::MAX);
+                        // From here on an autosave is about this drawing, so it may replace what
+                        // the crash left. Through the painter, behind the autosaves of the other.
+                        let files = self.files.clone();
+                        self.copy(move |_, _| drop(files.send(FileJob::TookOver)));
+                        self.autosave();
+                        self.shared.refresh_panels();
+                    }
+                    Err(problem) => {
+                        self.ask(Some(Question::Problem(format!(
+                            "It can't be restored: {problem}."
+                        ))));
+                    }
                 }
-            },
+            }
+            #[cfg(target_os = "macos")]
+            Message::Quit => self.close(),
+            #[cfg(target_os = "macos")]
+            Message::OpenThis(file) => self.waiting = Some(file),
             Message::Changed | Message::FirstPicture | Message::Stop(_) => {}
         }
+        self.let_in();
     }
+}
+
+/// Whether another drawing takes the place of the one that is here.
+fn brings_a_drawing(message: &Message) -> bool {
+    use Message::{Opened, Picture, Restored};
+    matches!(
+        message,
+        Opened { result: Ok(_), .. }
+            | Restored { result: Ok(_), .. }
+            | Picture { result: Ok(_), place: false, .. }
+    )
 }
 
 /// For speed tests: this many layers, all of them full of see-through paint. The one in the middle
@@ -1335,6 +1819,10 @@ fn fill_layers(document: &mut Document, count: u32) {
     document.active = count as usize / 2;
 }
 
+fn name_of(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// The name of a file without its ending.
 fn stem(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -1342,6 +1830,25 @@ fn stem(path: &Path) -> String {
 
 fn middle([left, top, right, bottom]: [f64; 4]) -> [f64; 2] {
     [(left + right) / 2.0, (top + bottom) / 2.0]
+}
+
+/// 100% and straight, with the same place of the drawing at this place of the window.
+fn full_size(show: &mut Show, around: [f64; 2], now: Instant) {
+    let window = show.window();
+    let place = show.motion.view().to_canvas(around, window);
+    let view = View { zoom: 1.0, angle: 0.0, middle: place };
+    show.motion.glide(view.holding(place, around, window), now);
+}
+
+/// The last report of a gesture.
+fn is_over(phase: TouchPhase) -> bool {
+    matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled)
+}
+
+/// A Mac speeds a wheel up by itself: a slow notch says about 0.1, a quick spin 10 or more. For
+/// zooming, each report is one step, as other drawing programs count it.
+pub fn notch(lines: f64) -> f64 {
+    if lines.is_finite() && lines != 0.0 { lines.signum() } else { 0.0 }
 }
 
 fn seconds(begun: Instant, at: Instant) -> f64 {

@@ -6,14 +6,14 @@ use brush::Kind;
 use canvas::Adjust;
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
-    Button, ComboBox, DragValue, Key, Label, Modal, PopupCloseBehavior, RichText, ScrollArea,
-    Slider, TextStyle, Ui,
+    Button, ComboBox, DragValue, Key, Label, Modal, PopupCloseBehavior, Response, RichText,
+    ScrollArea, Slider, TextStyle, Ui,
 };
 use render::{FrameRate, FrameStats};
 
 use crate::cropping::Frame;
 use crate::edit::Edit;
-use crate::keys::COMMAND;
+use crate::keys::{ALT, COMMAND, ENTER};
 use crate::layers;
 use crate::maker::{self, Maker};
 use crate::shared::{BIGGEST_BRUSH, Question, SMALLEST_BRUSH, Settings, Show, Status, Tool};
@@ -24,6 +24,27 @@ const FIXED_RATES: [u32; 6] = [60, 120, 144, 160, 180, 240];
 
 /// Where the panels remember what is typed.
 const RESIZING: &str = "other size of the drawing";
+
+/// What to do when no pressure arrives. The script that makes the preset is only for Windows.
+const PEN_HELP: &str = if cfg!(target_os = "macos") {
+    "OpenTabletDriver has to run, and macOS has to allow it in System Settings > \
+     Privacy & Security. Then draw a line with the pen."
+} else {
+    "In OpenTabletDriver choose File > Presets > Drawing, then draw a line."
+};
+
+/// On a Mac the bar at the bottom also has to work on a screen that stands upright: there is no
+/// room for a note at its end, so the note takes the place of the meter for a moment.
+const UPRIGHT: bool = cfg!(target_os = "macos");
+
+/// How to look around. A Mac has its trackpad besides.
+const VIEW_HELP: &str = if cfg!(target_os = "macos") {
+    "Zoom: pinch, wheel, or Cmd and two fingers\n\
+     Turn: turn two fingers, Shift+wheel, or R and drag\n\
+     Move: two fingers, or Space and drag"
+} else {
+    "Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag"
+};
 
 pub struct Facts {
     pub status: Status,
@@ -77,7 +98,13 @@ pub fn show(
         ui.horizontal_wrapped(|ui| about_tool(ui, settings, actions, facts));
     });
     egui::Panel::bottom("status").show(ui, |ui| {
-        ui.horizontal(|ui| status(ui, settings, actions, facts));
+        // An upright screen of a Mac can be too narrow for one line.
+        let all = |ui: &mut Ui| status(ui, settings, actions, facts);
+        if UPRIGHT {
+            ui.horizontal_wrapped(all)
+        } else {
+            ui.horizontal(all)
+        };
     });
     if settings.layers {
         egui::Panel::right("layers").resizable(false).show(ui, |ui| {
@@ -88,6 +115,8 @@ pub fn show(
         egui::Panel::right("maker").resizable(false).show(ui, |ui| {
             maker::show(ui, settings, maker, actions, &facts.shelf);
         });
+    } else {
+        maker.close();
     }
     if let Some(question) = &facts.status.question {
         ask(ui, question, actions);
@@ -108,7 +137,8 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     button(ui, true, "New", "N", Action::New);
     button(ui, true, "Open", "O", Action::Open);
     button(ui, true, "Save", "S", Action::Save);
-    button(ui, true, "Export", "Shift+E, and E alone does the same once more", Action::Export);
+    let again = format!("Shift+E. {COMMAND}+E does the same once more");
+    button(ui, true, "Export", &again, Action::Export);
     ui.separator();
     button(ui, facts.status.can_undo, "Undo", "Z", Action::Undo);
     button(ui, facts.status.can_redo, "Redo", "Shift+Z", Action::Redo);
@@ -147,18 +177,21 @@ fn tools(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts:
     ui.color_edit_button_srgb(&mut settings.brush.color).on_hover_text("Color");
     if ui
         .selectable_label(settings.picking || facts.picking, "Pick")
-        .on_hover_text("Take a color from the drawing: I and click, or hold Alt and click.")
+        .on_hover_text(format!(
+            "Take a color from the drawing: I and click, or hold {ALT} and click."
+        ))
         .clicked()
     {
         picked = Some(Action::Pick);
     }
     ui.separator();
+    let selects = |what: &str| format!("{what} Shift adds, {ALT} takes away.");
     for (tool, name, help) in [
-        (Tool::Fill, "Fill", "G. Fills everything of one color. A selection is a border."),
-        (Tool::Box, "Box", "M. Selects a rectangle. Shift adds, Alt takes away."),
-        (Tool::Lasso, "Lasso", "L. Selects what you go around. Shift adds, Alt takes away."),
-        (Tool::Wand, "Wand", "W. Selects everything of one color. Shift adds, Alt takes away."),
-        (Tool::Move, "Move", "V. Moves, scales and turns the layer, or what is selected."),
+        (Tool::Fill, "Fill", "G. Fills everything of one color. A selection is a border.".into()),
+        (Tool::Box, "Box", selects("M. Selects a rectangle.")),
+        (Tool::Lasso, "Lasso", selects("L. Selects what you go around.")),
+        (Tool::Wand, "Wand", selects("W. Selects everything of one color.")),
+        (Tool::Move, "Move", "V. Moves, scales and turns the layer, or what is selected.".into()),
     ] {
         if ui.selectable_label(settings.tool == tool, name).on_hover_text(help).clicked() {
             picked = Some(Action::Use(tool));
@@ -207,7 +240,7 @@ fn picture(ui: &mut Ui, actions: &mut Vec<Action>) {
         (
             "Resize",
             "Makes the whole drawing bigger or smaller, with all layers",
-            format!("{COMMAND}+Alt+I"),
+            format!("{COMMAND}+{ALT}+I"),
             Action::Resize,
         ),
         (
@@ -226,11 +259,21 @@ fn picture(ui: &mut Ui, actions: &mut Vec<Action>) {
 /// Done and Cancel, for tools that have an end.
 fn ends(ui: &mut Ui, actions: &mut Vec<Action>) {
     for (text, help, action) in
-        [("Done", "Enter", Action::PutDown), ("Cancel", "Esc", Action::PutBack)]
+        [("Done", ENTER, Action::PutDown), ("Cancel", "Esc", Action::PutBack)]
     {
         if ui.button(text).on_hover_text(help).clicked() {
             actions.push(action);
         }
+    }
+}
+
+/// Begins another row if there is less space than this in the row. A slider doesn't do that by
+/// itself: it would go on outside the window.
+fn need(ui: &mut Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+        // Or the first word would stand higher than what comes after it.
+        ui.set_row_height(ui.spacing().interact_size.y);
     }
 }
 
@@ -246,6 +289,7 @@ fn about_colors(ui: &mut Ui, adjust: &mut Adjust) {
         // Only the hue is not a part of something.
         let whole = if unit.is_empty() { most } else { 1.0 };
         let mut shown = (*value * whole).round();
+        need(ui, 220.0);
         ui.label(name).on_hover_text(help);
         let slider = Slider::new(&mut shown, -most..=most).suffix(unit).max_decimals(0);
         if ui.add(slider).on_hover_text(help).changed() {
@@ -267,7 +311,9 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
         }
         Tool::Wand => about_color(ui, settings),
         Tool::Box | Tool::Lasso => {
-            ui.label("Drag to select. Shift adds, Alt takes away, a click selects nothing.");
+            ui.label(format!(
+                "Drag to select. Shift adds, {ALT} takes away, a click selects nothing."
+            ));
         }
         Tool::Move => {
             ends(ui, actions);
@@ -290,7 +336,7 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
         Tool::Crop => {
             ends(ui, actions);
             if let Some([left, top, right, bottom]) = facts.crop {
-                ui.label(format!("{} \u{d7} {}", right - left, bottom - top));
+                together(ui, format!("{} \u{d7} {}", right - left, bottom - top));
             }
             ui.label("Drag a handle, or drag a new box. What is dark will be cut off.");
         }
@@ -303,9 +349,14 @@ fn about_tool(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, f
     };
     button(ui, "Fit", "0", Action::Fit);
     button(ui, "100%", "1", Action::FullSize);
-    let degrees = facts.angle.to_degrees().rem_euclid(360.0).round() % 360.0;
-    ui.label(format!("{}   {degrees:.0}\u{b0}", percent(facts.zoom)))
-        .on_hover_text("Zoom: wheel\nTurn: Shift+wheel, or R and drag\nMove: Space and drag");
+    together(ui, format!("{}   {:.0}\u{b0}", percent(facts.zoom), degrees(facts.angle)))
+        .on_hover_text(VIEW_HELP);
+}
+
+/// From 0 to 359.
+fn degrees(angle: f64) -> f64 {
+    // Adding 0 makes "-0" into "0".
+    angle.to_degrees().rem_euclid(360.0).round() % 360.0 + 0.0
 }
 
 fn about_color(ui: &mut Ui, settings: &mut Settings) {
@@ -351,14 +402,17 @@ fn pressure(ui: &mut Ui, settings: &mut Settings, pen: Option<f32>) {
     });
     match pen {
         Some(pressure) => ui.label(format!("The tablet sends pressure: {:.0}%", pressure * 100.0)),
-        None => ui.label("No pressure has arrived from a tablet yet.").on_hover_text(
-            "In OpenTabletDriver choose File > Presets > Drawing, then draw a line.",
-        ),
+        None => ui.label("No pressure has arrived from a tablet yet.").on_hover_text(PEN_HELP),
     };
     ui.separator();
     ui.label("Mouse");
     ui.checkbox(&mut settings.speed_pressure, "Thinner when quick")
         .on_hover_text("Makes up pressure from the speed of the mouse, so lines get thin ends.");
+}
+
+/// A label that goes to the next row as a whole. Others are torn if a row is too short for them.
+fn together(ui: &mut Ui, text: String) -> Response {
+    ui.add(Label::new(text).extend())
 }
 
 fn percent(zoom: f64) -> String {
@@ -367,29 +421,36 @@ fn percent(zoom: f64) -> String {
 }
 
 fn status(ui: &mut Ui, settings: &mut Settings, actions: &mut Vec<Action>, facts: &Facts) {
+    let note = facts.status.note.as_ref().and_then(|note| {
+        let left = note.until.saturating_duration_since(std::time::Instant::now());
+        (!left.is_zero()).then_some((&note.text, left))
+    });
     // Always as wide, so nothing beside it jumps.
-    ui.monospace(meter_text(facts.status.stats)).on_hover_text(format!(
-        "work: making the picture. brush: drawing the line, at the same time.\n\
-         lag: from the hand to the finished picture. The screen itself comes on top.\n{}",
-        facts.status.graphics
-    ));
+    if let Some((text, _)) = note.filter(|_| UPRIGHT) {
+        ui.strong(RichText::new(as_wide_as_the_meter(text)).monospace());
+    } else {
+        ui.monospace(meter_text(facts.status.stats)).on_hover_text(format!(
+            "work: making the picture. brush: drawing the line, at the same time.\n\
+             lag: from the hand to the finished picture. The screen itself comes on top.\n{}",
+            facts.status.graphics
+        ));
+    }
     ui.separator();
     ui.label("Frame rate");
     frame_rate(ui, &mut settings.frame_rate, facts.screen_hz);
     ui.checkbox(&mut settings.keep_drawing, "Keep drawing to measure")
         .on_hover_text("Off: Drawer rests when nothing changes, and the computer stays cool.");
     ui.separator();
-    ui.label(format!("{} \u{d7} {}", facts.size[0], facts.size[1]));
+    together(ui, format!("{} \u{d7} {}", facts.size[0], facts.size[1]));
     if ui.button("About").on_hover_text("Version, folder and licences").clicked() {
         actions.push(Action::About);
     }
-    if let Some(note) = &facts.status.note {
-        let left = note.until.saturating_duration_since(std::time::Instant::now());
-        if !left.is_zero() {
+    if let Some((text, left)) = note {
+        if !UPRIGHT {
             ui.separator();
-            ui.strong(&note.text);
-            ui.request_repaint_after(left);
+            ui.strong(text);
         }
+        ui.request_repaint_after(left);
     }
 }
 
@@ -425,7 +486,11 @@ fn meter_text(stats: Option<FrameStats>) -> String {
             s.fps, s.slowest_ms, s.work_ms, s.brush_ms
         )
     });
-    format!("{:<64}", text.unwrap_or_else(|| "resting".to_owned()))
+    as_wide_as_the_meter(&text.unwrap_or_else(|| "resting".to_owned()))
+}
+
+fn as_wide_as_the_meter(text: &str) -> String {
+    format!("{text:<64}")
 }
 
 /// Lies over everything until it is answered.
@@ -530,6 +595,14 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
                 licences(ui);
                 buttons(ui, &[("Close", Answer::Cancel)]);
             }
+            Question::TwoVersions { yours, other } => {
+                ui.heading("There are two versions now");
+                ui.label(format!(
+                    "Something else has changed this file since you opened it. Your drawing is \
+                     saved as {yours}. The other version is beside it, as {other}."
+                ));
+                buttons(ui, &[("OK", Answer::Cancel)]);
+            }
             Question::Problem(text) => {
                 ui.heading("That did not work");
                 ui.label(text);
@@ -550,11 +623,15 @@ fn ask(ui: &mut Ui, question: &Question, actions: &mut Vec<Action>) {
     actions.extend(answer.map(Action::Answer));
 }
 
+// Each system has other libraries. Made by `scripts/licences.ps1` and `scripts/licences-mac.py`.
+#[cfg(not(target_os = "macos"))]
+const LICENCES: &str = include_str!("../licences.txt");
+#[cfg(target_os = "macos")]
+const LICENCES: &str = include_str!("../licences-mac.txt");
+
 /// Whoever gave their work to Drawer wants this to be in every copy of it.
 fn licences(ui: &mut Ui) {
-    // Made by `scripts/licences.ps1`.
-    static LINES: LazyLock<Vec<&str>> =
-        LazyLock::new(|| include_str!("../licences.txt").lines().collect());
+    static LINES: LazyLock<Vec<&str>> = LazyLock::new(|| LICENCES.lines().collect());
     let height = ui.text_style_height(&TextStyle::Monospace);
     let most = (ui.ctx().content_rect().height() - 220.0).clamp(80.0, 420.0);
     // Only the lines that can be seen are laid out.
@@ -572,6 +649,7 @@ mod tests {
     use canvas::{Blend, LayerInfo};
 
     use super::*;
+    use crate::shared::Note;
 
     fn some_stats(fps: f64, slowest_ms: f64, work_ms: f64, lag_ms: Option<f64>) -> FrameStats {
         FrameStats { fps, slowest_ms, work_ms, brush_ms: work_ms, lag_ms }
@@ -588,6 +666,15 @@ mod tests {
         assert_eq!(widths, [widths[0]; 3]);
     }
 
+    #[test]
+    fn the_angle_is_never_minus_0() {
+        let nearly = std::f64::consts::TAU - 0.001;
+        for (angle, text) in [(-0.0, "0"), (-1e-9, "0"), (-0.1, "354"), (1.0, "57"), (nearly, "0")]
+        {
+            assert_eq!(format!("{:.0}", degrees(angle)), text, "{angle}");
+        }
+    }
+
     /// The panels with a mouse, but without a window.
     struct Bar {
         context: egui::Context,
@@ -597,6 +684,8 @@ mod tests {
         actions: Vec<Action>,
         question: Option<Question>,
         layers: Vec<LayerInfo>,
+        note: Option<Note>,
+        width: f32,
         time: f64,
     }
 
@@ -612,6 +701,8 @@ mod tests {
                 layers: [(1, "Paint"), (2, "Lines"), (3, "Light")]
                     .map(|(id, name)| LayerInfo::new(id, name.to_owned()))
                     .to_vec(),
+                note: None,
+                width: 1280.0,
                 time: 0.0,
             }
         }
@@ -619,7 +710,7 @@ mod tests {
         /// Returns every text and where it is.
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
             self.time += 0.006;
-            let size = egui::vec2(1280.0, 800.0);
+            let size = egui::vec2(self.width, 800.0);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 time: Some(self.time),
@@ -633,6 +724,7 @@ mod tests {
                 layers: self.layers.clone(),
                 active_layer: 2,
                 has_selection: true,
+                note: self.note.clone(),
                 ..Default::default()
             };
             let shown = Show { screen_hz: Some(160.0), size: [4000, 3000], ..Default::default() };
@@ -701,6 +793,77 @@ mod tests {
         assert_eq!(bar.actions, wanted);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notes_and_the_bar_at_the_bottom_fit_on_an_upright_screen() {
+        for width in [640.0, 900.0, 1040.0, 1080.0, 1280.0] {
+            let mut bar = Bar { width, ..Bar::new() };
+            let without = bar.rest();
+            bar.note = Some(Note::new("Saved a copy: my cat 12.drawer"));
+            let with = bar.rest();
+            for (text, place) in without.iter().chain(&with).filter(|(text, _)| !text.is_empty()) {
+                assert!(place.right() <= width, "{text} ends at {} of {width}", place.right());
+            }
+            let has = |texts: &[(String, egui::Rect)], part: &str| {
+                texts.iter().any(|(text, _)| text.contains(part))
+            };
+            assert!(has(&with, "my cat 12") && !has(&with, "slowest"));
+            // Nothing jumps when it comes.
+            let place = |texts: &[(String, egui::Rect)]| {
+                texts.iter().find(|(text, _)| text == "About").unwrap().1
+            };
+            assert_eq!(place(&without), place(&with));
+        }
+    }
+
+    #[test]
+    fn everything_about_a_tool_fits_into_the_window() {
+        for width in [640.0, 780.0, 900.0, 1000.0, 1040.0, 1080.0, 1280.0, 1920.0] {
+            let mut bar = Bar { width, ..Bar::new() };
+            for tool in [
+                Tool::Draw,
+                Tool::Fill,
+                Tool::Wand,
+                Tool::Box,
+                Tool::Lasso,
+                Tool::Move,
+                Tool::Adjust,
+                Tool::Crop,
+            ] {
+                bar.settings.tool = tool;
+                let texts = bar.rest();
+                for (text, place) in texts.iter().filter(|(text, _)| !text.is_empty()) {
+                    let end = place.right();
+                    assert!(end <= width, "{tool:?}: {text} ends at {end} of {width}");
+                }
+                assert!(texts.iter().any(|(text, _)| text == "Fit"));
+                // Each word stands as high as its number, also where a new row begins.
+                for pair in texts.windows(2).filter(|_| tool == Tool::Adjust) {
+                    let [(name, word), (_, number)] = pair else { unreachable!() };
+                    if ["Brightness", "Contrast", "Saturation", "Warmth", "Hue"].contains(&&**name)
+                    {
+                        let off = word.center().y - number.center().y;
+                        assert!(off.abs() < 1.5, "{width}: {name} is off by {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_words_are_never_torn() {
+        for width in (640..=1920).step_by(8) {
+            let mut bar = Bar { width: width as f32, ..Bar::new() };
+            for tool in [Tool::Draw, Tool::Fill, Tool::Box, Tool::Move, Tool::Adjust, Tool::Crop] {
+                bar.settings.tool = tool;
+                for (text, place) in bar.rest() {
+                    let torn = text.len() < 30 && place.height() > 20.0;
+                    assert!(!torn, "{width} {tool:?}: {text}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_licences_can_be_read() {
         let mut bar = Bar::new();
@@ -710,10 +873,11 @@ mod tests {
         assert!(has("D:/Drawer data") && has("work of many others") && has("Close"));
         // Far fewer than there are, or the panels would get slow.
         assert!(texts.len() < 150, "{}", texts.len());
-        let all = include_str!("../licences.txt");
         for part in ["egui 0.", "winit 0.", "Font: Ubuntu Light", "The Rust Standard Library"] {
-            assert!(all.contains(part), "{part}");
+            assert!(LICENCES.contains(part), "{part}");
         }
+        // The list of this system, not the one of the other.
+        assert_eq!(LICENCES.contains("objc2 0."), cfg!(target_os = "macos"));
         bar.click("Close");
         assert_eq!(bar.actions, [Action::Answer(Answer::Cancel)]);
     }
@@ -783,12 +947,40 @@ mod tests {
         let Shape::Drawn(second) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
         let paint = |tip: brush::Tip| tip.pixels().iter().map(|&p| u64::from(p)).sum::<u64>();
         assert!(paint(second) > paint(first) + 100_000);
+        // A quick tap makes a dot.
+        let pos = egui::pos2(x, y - 25.0);
+        let tap = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bar.frame(vec![egui::Event::PointerMoved(pos)]);
+        bar.frame(vec![tap(true), tap(false)]);
+        let Shape::Drawn(dot) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
+        assert!(paint(dot) > paint(second) + 10_000, "{} {}", paint(dot), paint(second));
         bar.click("Clear");
         let Shape::Drawn(third) = bar.settings.brush.recipe.shape else { panic!("not drawn") };
         assert_eq!(paint(third), 0);
 
         bar.click("Make a copy");
         bar.click("Delete");
+        assert_eq!(bar.actions, [Action::CopyBrush]);
+        // Closing the panel is no yes, and neither is a double click.
+        bar.click("Close");
+        bar.settings.maker = true;
+        let texts = bar.rest();
+        let pos = texts.iter().find(|(text, _)| text == "Delete").unwrap().1.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bar.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false, true, false, true, false] {
+            bar.frame(vec![button(pressed)]);
+        }
         assert_eq!(bar.actions, [Action::CopyBrush]);
         bar.click("Really delete it");
         assert_eq!(bar.actions[1..], [Action::DeleteBrush(9)]);
@@ -805,6 +997,11 @@ mod tests {
             (Question::NewSize([4000, 3000]), "Create", Answer::Create([4000, 3000])),
             (Question::Resize([4000, 3000]), "Resize", Answer::Resize([4000, 3000])),
             (Question::Problem("Oh.".to_owned()), "OK", Answer::Cancel),
+            (
+                Question::TwoVersions { yours: String::new(), other: String::new() },
+                "OK",
+                Answer::Cancel,
+            ),
             (Question::Export, "The paper", Answer::Export { paper: true }),
             (Question::Export, "Nothing (see-through)", Answer::Export { paper: false }),
             (Question::Recover { name: "cat".to_owned(), minutes: 3 }, "Restore", Answer::Restore),

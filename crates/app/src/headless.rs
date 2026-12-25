@@ -11,13 +11,13 @@ use render::Screen;
 
 use crate::crew::Crew;
 use crate::demo;
-use crate::options::Options;
+use crate::options::{LONGEST_TEST, Options};
 use crate::panel_thread;
 use crate::shared::lock;
 use crate::studio::{Hand, Message, Tell};
 
 const PICTURE: [u32; 2] = [1920, 1200];
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 type Problem = Box<dyn Error>;
 
@@ -34,7 +34,8 @@ pub fn run(options: &Options) -> Result<(), Problem> {
     if options.speed_test.is_none() {
         return Err("without a window there has to be something to do".into());
     }
-    let result = drawer.wait_for(|message| matches!(message, Message::Stop(_)))?;
+    let most = Duration::from_secs(LONGEST_TEST) + PATIENCE;
+    let result = drawer.wait_up_to(most, |message| matches!(message, Message::Stop(_)))?;
     drawer.crew.stop();
     match result {
         Message::Stop(result) => result.map_err(Into::into),
@@ -81,8 +82,18 @@ impl Headless {
 
     /// Handles news until this one comes.
     pub fn wait_for(&mut self, wanted: impl Fn(&Message) -> bool) -> Result<Message, Problem> {
+        self.wait_up_to(PATIENCE, wanted)
+    }
+
+    /// Others come all the time, so without an end this could wait for ever.
+    fn wait_up_to(
+        &mut self,
+        most: Duration,
+        wanted: impl Fn(&Message) -> bool,
+    ) -> Result<Message, Problem> {
+        let end = Instant::now() + most;
         loop {
-            let message = self.news.recv_timeout(PATIENCE)?;
+            let message = self.news.recv_timeout(end.saturating_duration_since(Instant::now()))?;
             if wanted(&message) {
                 return Ok(message);
             }
@@ -126,13 +137,14 @@ impl Headless {
 
     pub fn save(&mut self, path: &Path) -> Result<(), Problem> {
         self.crew.studio.hear(Message::SaveTo(Some(path.to_owned())));
-        match self.wait_for(|message| matches!(message, Message::Saved { .. }))? {
-            Message::Saved { result: Err(problem), .. } => Err(problem.into()),
-            saved => {
-                self.crew.studio.hear(saved);
-                Ok(())
-            }
-        }
+        let saved = self.wait_for(|message| matches!(message, Message::Saved { .. }))?;
+        let problem = match &saved {
+            Message::Saved { result: Err(problem), .. } => Some(problem.clone()),
+            _ => None,
+        };
+        // As in the program, the studio also hears of a save that failed.
+        self.crew.studio.hear(saved);
+        problem.map_or(Ok(()), |problem| Err(problem.into()))
     }
 
     pub fn hand(&mut self, hand: Hand) {
@@ -180,11 +192,13 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
-    use canvas::pixel_parts;
+    use canvas::{View, pixel_parts};
     use input::Pen;
     use render::Lifted;
+    use winit::event::TouchPhase;
 
     use super::*;
     use crate::edit::Edit;
@@ -391,6 +405,52 @@ mod tests {
     }
 
     /// The painter needs a moment for a stroke. Closing in that moment must not lose it.
+    /// The hand can be where a line changes nothing. What is around the brush has to be with it.
+    #[test]
+    fn the_ring_of_the_brush_follows_the_hand_even_if_nothing_is_painted() {
+        let options = Options { canvas: [600, 400], brush: Some(100.0), ..Default::default() };
+        let mut drawer = Headless::start(SIZE, 1.0, &options).unwrap();
+        // With space around the paper.
+        act(&mut drawer, Action::FullSize);
+        drawer.settle().unwrap();
+        drawer.line(&[[-50.0, 200.0], [650.0, 200.0]], [5000.0; 2]);
+        let next_picture = |drawer: &Headless| {
+            let (sender, picture) = channel();
+            lock(&drawer.crew.shared().show).copy = Some(sender);
+            picture
+        };
+        for case in ["ink on ink", "beside the paper", "an eraser over nothing", "a hidden layer"] {
+            let [from, to] = match case {
+                "ink on ink" => [[200.0, 200.0], [300.0, 200.0]],
+                "beside the paper" => [[-80.0, 200.0], [-80.0, 350.0]],
+                _ => [[150.0, 60.0], [450.0, 60.0]],
+            };
+            if case == "an eraser over nothing" {
+                act(&mut drawer, Action::Eraser);
+            } else if case == "a hidden layer" {
+                let id = drawer.document().unwrap().0.layers[0].info.id;
+                act(&mut drawer, Action::Edit(Edit::Show(id, false)));
+            }
+            let start = to_window(&drawer, from);
+            drawer.hand(Hand::Move(start));
+            drawer.hand(Hand::Down);
+            assert!(drawer.crew.studio.is_busy(), "{case}");
+            drawer.settle().unwrap();
+            // Until no more pictures come by themselves.
+            std::thread::sleep(crate::display::AFTERGLOW * 2);
+            let before = next_picture(&drawer);
+            drawer.crew.shared().bell.ring(crate::shared::Rung::Once);
+            let before = before.recv_timeout(PATIENCE).unwrap();
+            let after = next_picture(&drawer);
+            let end = to_window(&drawer, to);
+            drawer.hand(Hand::Move(end));
+            let after = after.recv_timeout(Duration::from_secs(2));
+            assert!(after.is_ok_and(|after| after != before), "{case}");
+            drawer.hand(Hand::Up);
+        }
+        drawer.crew.stop();
+    }
+
     #[test]
     fn a_stroke_counts_before_it_is_painted() {
         let mut drawer = start([1700, 1600]);
@@ -447,6 +507,271 @@ mod tests {
         assert!(drawer.crew.studio.is_unsaved());
         assert_eq!(std::fs::read(&file).unwrap(), b"This is not a drawing.");
         drawer.crew.stop();
+    }
+
+    /// A big file, or one that has to come from the cloud first, takes a while. Everything goes on
+    /// meanwhile, saving too.
+    /// Such as on the other computer, in a folder that is the same on both.
+    #[test]
+    fn what_somebody_else_has_saved_is_kept_beside_it() {
+        let folder = Folder::new("two-versions");
+        let file = folder.0.join("cat.drawer");
+        let options = Options { canvas: [900, 600], ..Default::default() };
+        let mut drawer = Headless::start(SIZE, 1.0, &options).unwrap();
+        drawer.line(&[[500.0, 400.0], [900.0, 500.0]], [1000.0; 2]);
+        drawer.save(&file).unwrap();
+        let theirs = || {
+            let mut opened = project::open(&file, desk()).unwrap();
+            opened.document.new_layer();
+            project::save(&opened.document, &opened.desk, &file, Some(&opened.saved)).unwrap();
+            opened.document
+        };
+        let first = theirs();
+        drawer.line(&[[500.0, 100.0], [800.0, 200.0]], [1000.0; 2]);
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        let (yours, other) = ("cat.drawer".into(), "cat (other version).drawer".into());
+        assert_eq!(question(&drawer), Some(Question::TwoVersions { yours, other }));
+        assert!(!drawer.crew.studio.is_unsaved());
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        assert_eq!(question(&drawer), None);
+        let (mine, _) = drawer.document().unwrap();
+        let open = |name: &str| project::open(&folder.0.join(name), desk()).unwrap().document;
+        assert!(same(&open("cat.drawer"), &mine));
+        assert!(same(&open("cat (other version).drawer"), &first));
+
+        // Whoever is on the way out hears it too, and then goes.
+        theirs();
+        drawer.line(&[[500.0, 500.0], [700.0, 300.0]], [1000.0; 2]);
+        drawer.crew.studio.close();
+        act(&mut drawer, Action::Answer(Answer::Save));
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        assert!(matches!(question(&drawer), Some(Question::TwoVersions { .. })));
+        assert_eq!(drawer.crew.studio.wish(), None);
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        assert_eq!((question(&drawer), drawer.crew.studio.wish()), (None, Some(Wish::Close)));
+        assert!(folder.0.join("cat (other version 2).drawer").is_file());
+        drawer.crew.stop();
+    }
+
+    /// Many press Cmd+S twice. The second one must not go to the old name of the drawing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saving_twice_after_a_rename_makes_no_second_file() {
+        let folder = Folder::new("saving-twice");
+        let [old, new] = ["cat.drawer", "dog.drawer"].map(|name| folder.0.join(name));
+        let mut drawer = start([900, 600]);
+        drawer.save(&old).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        act(&mut drawer, Action::Save);
+        drawer.line(&[[200.0, 200.0], [700.0, 400.0]], [2000.0; 2]);
+        act(&mut drawer, Action::Save);
+        for _ in 0..2 {
+            let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+            drawer.crew.studio.hear(saved);
+        }
+        assert!(!old.exists(), "there is a second file under the old name");
+        assert!(drawer.crew.studio.title().starts_with("dog"), "{}", drawer.crew.studio.title());
+        let kept = project::open(&new, desk()).unwrap().document;
+        assert!(same(&kept, &drawer.document().unwrap().0));
+        drawer.crew.stop();
+    }
+
+    /// A second save that is still under way must not give its name to a drawing that was made
+    /// meanwhile, which the next save would then put into the old file.
+    #[test]
+    fn a_new_drawing_does_not_get_the_name_of_the_one_before() {
+        let folder = Folder::new("saving-new");
+        let [one, picture] = ["one.drawer", "new.png"].map(|name| folder.0.join(name));
+        let mut drawer = start([900, 600]);
+        drawer.save(&one).unwrap();
+        act(&mut drawer, Action::Save);
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        act(&mut drawer, Action::New);
+        act(&mut drawer, Action::Answer(Answer::Create([800, 600])));
+        // The files thread does one thing after the other: once the picture is out, nothing of
+        // before is on its way any more.
+        drawer.crew.studio.hear(Message::ExportTo(Some(picture)));
+        let exported = drawer.wait_for(|m| matches!(m, Message::Exported { .. })).unwrap();
+        drawer.crew.studio.hear(exported);
+        assert_eq!(drawer.crew.studio.title(), "New drawing - Drawer");
+        drawer.crew.stop();
+    }
+
+    /// The first save can take long, such as to a disk in the network.
+    #[test]
+    fn a_place_that_is_chosen_during_a_save_comes_next() {
+        let folder = Folder::new("chosen-later");
+        let [one, two] = ["one.drawer", "two.drawer"].map(|name| folder.0.join(name));
+        let mut drawer = start([900, 600]);
+        drawer.save(&one).unwrap();
+        act(&mut drawer, Action::Save);
+        drawer.crew.studio.hear(Message::SaveTo(Some(two.clone())));
+        drawer.line(&[[200.0, 200.0], [700.0, 400.0]], [2000.0; 2]);
+        // It is not done with the first one, so this has to wait for both.
+        act(&mut drawer, Action::New);
+        assert_eq!(question(&drawer), None);
+        for title in ["\u{2022} one - Drawer", "two - Drawer"] {
+            let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+            drawer.crew.studio.hear(saved);
+            assert_eq!(drawer.crew.studio.title(), title);
+        }
+        assert!(matches!(question(&drawer), Some(Question::NewSize(_))));
+        let now = drawer.document().unwrap().0;
+        assert!(same(&now, &project::open(&two, desk()).unwrap().document));
+        assert!(!same(&now, &project::open(&one, desk()).unwrap().document));
+        drawer.crew.stop();
+    }
+
+    /// What a crash left behind can take the place of a drawing that is just being saved.
+    #[test]
+    fn news_about_an_earlier_drawing_says_nothing_about_this_one() {
+        let folder = Folder::new("earlier");
+        let [one, two] = ["one.drawer", "two.drawer"].map(|name| folder.0.join(name));
+        let mut drawer = start([900, 600]);
+        drawer.save(&one).unwrap();
+        act(&mut drawer, Action::Save);
+        let result = Ok((Box::new(Document::new(800, 600).unwrap()), desk()));
+        let (original, outdated, known) = (Some(two.clone()), false, None);
+        drawer.crew.studio.hear(Message::Restored { original, outdated, known, result });
+        for _ in 0..2 {
+            let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+            drawer.crew.studio.hear(saved);
+            assert!(drawer.crew.studio.title().contains("two"), "{}", drawer.crew.studio.title());
+            act(&mut drawer, Action::Save);
+        }
+        drawer.crew.stop();
+        let width = |path: &Path| project::open(path, desk()).unwrap().document.width();
+        assert_eq!((width(&one), width(&two)), (900, 800));
+    }
+
+    /// A drawing is renamed in Finder to keep it, and then saved under its old name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_chosen_in_the_save_window_is_the_one_that_is_written() {
+        let folder = Folder::new("chosen-name");
+        let [old, aside] = ["cat.drawer", "cat kept.drawer"].map(|name| folder.0.join(name));
+        let mut drawer = start([900, 600]);
+        drawer.save(&old).unwrap();
+        std::fs::rename(&old, &aside).unwrap();
+        let before = std::fs::read(&aside).unwrap();
+        drawer.line(&[[200.0, 200.0], [700.0, 400.0]], [2000.0; 2]);
+        act(&mut drawer, Action::SaveAs);
+        assert!(matches!(drawer.crew.studio.wish(), Some(Wish::AskWhereToSave { .. })));
+        drawer.save(&old).unwrap();
+        assert!(old.exists(), "the chosen name was not written");
+        assert!(std::fs::read(&aside).unwrap() == before, "the renamed one was written over");
+        drawer.crew.stop();
+    }
+
+    /// Somebody else changed the drawing, and meanwhile another file was on its way in.
+    #[test]
+    fn a_file_that_loads_meanwhile_does_not_make_drawer_forget_this_one() {
+        for picture in [false, true] {
+            let folder = Folder::new(if picture { "forgetting-png" } else { "forgetting" });
+            let file = folder.0.join("cat.drawer");
+            let other = folder.0.join(if picture { "dog.png" } else { "dog.drawer" });
+            let dog = Document::new(800, 600).unwrap();
+            if picture {
+                project::export(&dog, &other, true).unwrap();
+            } else {
+                project::save(&dog, &desk(), &other, None).unwrap();
+            }
+            let mut drawer = start([900, 600]);
+            drawer.save(&file).unwrap();
+            // Such as on the other computer.
+            let mut theirs = project::open(&file, desk()).unwrap();
+            theirs.document.new_layer();
+            project::save(&theirs.document, &theirs.desk, &file, Some(&theirs.saved)).unwrap();
+            // Another file is opened, and something is drawn before it arrives.
+            drawer.crew.studio.hear(Message::OpenFrom(Some(other)));
+            drawer.line(&[[200.0, 200.0], [700.0, 400.0]], [2000.0; 2]);
+            let arrived = drawer
+                .wait_for(|m| matches!(m, Message::Opened { .. } | Message::Picture { .. }))
+                .unwrap();
+            drawer.crew.studio.hear(arrived);
+            assert_eq!(question(&drawer), Some(Question::Unsaved));
+            act(&mut drawer, Action::Answer(Answer::Save));
+            let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+            drawer.crew.studio.hear(saved);
+            let aside = folder.0.join("cat (other version).drawer");
+            assert!(aside.is_file(), "what somebody else saved is gone ({picture})");
+            let layers = project::open(&aside, desk()).unwrap().document.layers.len();
+            assert_eq!(layers, theirs.document.layers.len());
+            drawer.crew.stop();
+        }
+    }
+
+    #[test]
+    fn a_save_while_another_file_loads_stays_with_its_own_drawing() {
+        let folder = Folder::new("saving-loading");
+        let [one, two] = ["one.drawer", "two.drawer"].map(|name| folder.0.join(name));
+        let mut drawer = start([1700, 1600]);
+        scribble(&mut drawer, 2);
+        drawer.save(&two).unwrap();
+        act(&mut drawer, Action::Undo);
+        drawer.save(&one).unwrap();
+        let (first, _) = drawer.document().unwrap();
+
+        // The other one is asked for, and then comes Cmd+S, out of habit.
+        drawer.crew.studio.hear(Message::OpenFrom(Some(two.clone())));
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        let begun = Instant::now();
+        while !drawer.crew.studio.title().starts_with("two")
+            && begun.elapsed() < Duration::from_secs(5)
+        {
+            drawer.document().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        let kept = project::open(&one, desk()).unwrap().document;
+        assert!(same(&first, &kept), "the first drawing was saved over");
+        assert!(drawer.crew.studio.title().starts_with("two"));
+        let second = project::open(&two, desk()).unwrap().document;
+        assert!(same(&second, &drawer.document().unwrap().0));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn what_is_drawn_while_another_file_loads_is_not_thrown_away() {
+        let folder = Folder::new("drawn-loading");
+        let other = folder.0.join("other.drawer");
+        project::save(&Document::new(800, 600).unwrap(), &desk(), &other, None).unwrap();
+        // A whole stroke, and one that is still on its way when the file arrives.
+        for lifted in [true, false] {
+            let mut drawer = start([1700, 1600]);
+            drawer.crew.studio.hear(Message::OpenFrom(Some(other.clone())));
+            if lifted {
+                drawer.line(&[[200.0, 200.0], [900.0, 700.0]], [2000.0; 2]);
+            } else {
+                drawer.hand(Hand::Move([600.0, 400.0]));
+                drawer.hand(Hand::Down);
+            }
+            let opened = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+            drawer.crew.studio.hear(opened);
+            assert_eq!(question(&drawer), Some(Question::Unsaved));
+            if !lifted {
+                drawer.hand(Hand::Up);
+            }
+            let (document, _) = drawer.document().unwrap();
+            assert_eq!(document.width(), 1700);
+            assert!(document.layers[0].tiles.filled().count() > 0);
+            // Then the other one is read again, and comes.
+            act(&mut drawer, Action::Answer(Answer::DontSave));
+            let opened = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+            drawer.crew.studio.hear(opened);
+            assert_eq!(question(&drawer), None);
+            assert_eq!(drawer.document().unwrap().0.width(), 800);
+            drawer.crew.stop();
+        }
     }
 
     #[test]
@@ -553,6 +878,44 @@ mod tests {
         drawer.crew.stop();
     }
 
+    #[test]
+    fn a_save_in_the_middle_of_a_line_does_not_count_once_the_line_is_undone() {
+        let folder = Folder::new("half");
+        let file = folder.0.join("a.drawer");
+        let mut drawer = start([1700, 1600]);
+        drawer.line(&[[200.0, 200.0], [900.0, 200.0]], [2000.0; 2]);
+        drawer.save(&file).unwrap();
+        drawer.hand(Hand::Move([400.0, 400.0]));
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Move([700.0, 450.0]));
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        drawer.hand(Hand::Up);
+        act(&mut drawer, Action::Undo);
+        drawer.document().unwrap();
+        // The file has a part of the line, which the drawing has not.
+        assert!(drawer.crew.studio.is_unsaved());
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn an_autosave_in_the_middle_of_a_line_is_made_again_once_the_line_is_undone() {
+        let folder = Folder::new("half-recovered");
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        drawer.line(&[[200.0, 200.0], [900.0, 200.0]], [2000.0; 2]);
+        drawer.document().unwrap();
+        drawer.hand(Hand::Move([400.0, 400.0]));
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Move([700.0, 450.0]));
+        autosave(&mut drawer);
+        drawer.hand(Hand::Up);
+        act(&mut drawer, Action::Undo);
+        // Waits for another one. The first has a part of the line, which the drawing has not.
+        autosave(&mut drawer);
+        drawer.crew.stop();
+    }
+
     fn with_recovery(folder: &Folder) -> Options {
         let recovery = Some(folder.0.join("recovery"));
         Options { canvas: [1700, 1600], recovery, ..Default::default() }
@@ -566,7 +929,7 @@ mod tests {
     }
 
     fn recovery_files(folder: &Folder) -> usize {
-        std::fs::read_dir(folder.0.join("recovery")).unwrap().count()
+        std::fs::read_dir(folder.0.join("recovery")).map_or(0, |files| files.count())
     }
 
     /// Runs only as a part of the next test, which kills it.
@@ -656,10 +1019,384 @@ mod tests {
         assert_eq!(recovery_files(&folder), 0);
     }
 
+    /// What a crashed Drawer leaves: a drawing, an hour ago, and a lock that nobody holds. Then
+    /// the next one restores it.
+    /// Drawer after a crash. It asks what to do with a drawing that is 800 pixels wide.
+    fn crashed(folder: &Folder, lock_text: &str) -> Headless {
+        let recovery = folder.0.join("recovery");
+        std::fs::create_dir_all(&recovery).unwrap();
+        let left = recovery.join("1-1.drawer");
+        project::save(&Document::new(800, 600).unwrap(), &desk(), &left, None).unwrap();
+        std::fs::write(recovery.join("1-1.lock"), lock_text).unwrap();
+        written_hours_ago(&left, 1);
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(folder)).unwrap();
+        let begun = Instant::now();
+        while question(&drawer).is_none() {
+            assert!(begun.elapsed() < PATIENCE);
+            drawer.document().unwrap();
+        }
+        drawer
+    }
+
+    fn restore(folder: &Folder, lock_text: &str) -> Headless {
+        let mut drawer = crashed(folder, lock_text);
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        assert!(drawer.crew.studio.title().starts_with("\u{2022} cat"));
+        drawer
+    }
+
+    fn written_hours_ago(path: &Path, hours: u64) {
+        let time = std::time::SystemTime::now() - Duration::from_secs(3600 * hours);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    /// After "Not now" the user can go on with the file and save newer work in it. Or that comes
+    /// from another computer, and then the time of the file says nothing.
+    #[test]
+    fn what_is_restored_does_not_take_over_a_newer_file() {
+        for (hours, note, newer) in [
+            (2, None, false),
+            (0, None, true),
+            (2, Some(true), false),
+            (0, Some(true), false),
+            (2, Some(false), true),
+            (0, Some(false), true),
+        ] {
+            let folder = Folder::new("outdated");
+            let file = folder.0.join("cat.drawer");
+            let document = Document::new(900, 600).unwrap();
+            let saved = project::save(&document, &desk(), &file, None).unwrap();
+            written_hours_ago(&file, hours);
+            // Whether it is still the file that the crashed Drawer knew.
+            let note = note.map(|same| if same { saved.note() } else { "1 2".to_owned() });
+            let name = file.to_str().unwrap();
+            let text = note.map_or(name.to_owned(), |note| format!("{name}\0{note}"));
+            let mut drawer = restore(&folder, &text);
+            act(&mut drawer, Action::Save);
+            let asked = drawer.crew.studio.wish();
+            if newer {
+                assert_eq!(asked, Some(Wish::AskWhereToSave { name: "cat".to_owned() }));
+            } else {
+                assert_eq!(asked, None);
+                let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+                drawer.crew.studio.hear(saved);
+                assert_eq!(question(&drawer), None);
+            }
+            drawer.crew.stop();
+            let kept = project::open(&file, desk()).unwrap().document;
+            assert_eq!(kept.width(), if newer { 900 } else { 800 });
+        }
+    }
+
+    /// After a crash the program that syncs folders can be slower than the user.
+    #[test]
+    fn what_arrives_after_restoring_is_kept_too() {
+        let folder = Folder::new("synced-late");
+        let file = folder.0.join("cat.drawer");
+        let (one, two) = (Document::new(900, 600).unwrap(), Document::new(700, 600).unwrap());
+        let known = project::save(&one, &desk(), &file, None).unwrap();
+        let mut drawer = restore(&folder, &format!("{}\0{}", file.display(), known.note()));
+        project::save(&two, &desk(), &file, Some(&known)).unwrap();
+        written_hours_ago(&file, 2);
+        act(&mut drawer, Action::Save);
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        drawer.crew.studio.hear(saved);
+        assert!(matches!(question(&drawer), Some(Question::TwoVersions { .. })));
+        drawer.crew.stop();
+        let width =
+            |name: &str| project::open(&folder.0.join(name), desk()).unwrap().document.width();
+        assert_eq!((width("cat.drawer"), width("cat (other version).drawer")), (800, 700));
+    }
+
+    /// Autosave fails, such as on a full disk. What it wrote before must not be taken for the
+    /// drawing that comes next.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_autosave_does_not_give_one_drawing_to_another() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("mixed-recovery");
+        let dog = folder.0.join("dog.drawer");
+        project::save(&Document::new(800, 600).unwrap(), &desk(), &dog, None).unwrap();
+        let recovery = folder.0.join("recovery");
+        let may = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&recovery, mode).unwrap();
+        };
+        let fails = |drawer: &mut Headless| {
+            drawer.document().unwrap();
+            drawer.crew.studio.autosave();
+            let done = drawer.wait_for(|m| matches!(m, Message::Recovered(_))).unwrap();
+            assert!(matches!(done, Message::Recovered(Err(_))));
+            drawer.crew.studio.hear(done);
+        };
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        scribble(&mut drawer, 1);
+        autosave(&mut drawer);
+        may(0o500);
+        scribble(&mut drawer, 1);
+        fails(&mut drawer);
+        may(0o700);
+
+        drawer.crew.studio.open_this(dog);
+        act(&mut drawer, Action::Answer(Answer::DontSave));
+        let opened = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+        drawer.crew.studio.hear(opened);
+        scribble(&mut drawer, 1);
+        // Once more nothing can be written. Removing still works, as on a full disk.
+        let mut files = std::fs::read_dir(&recovery).unwrap().map(|file| file.unwrap().path());
+        let lock = files.find(|path| path.extension().is_some_and(|e| e == "lock")).unwrap();
+        std::fs::create_dir(lock.with_extension("drawer.part")).unwrap();
+        fails(&mut drawer);
+        // Drawer crashes.
+        drawer.crew.studio.rescue();
+        drawer.crew.stop();
+        // Whatever the next start offers, it is not the first drawing under the second name.
+        let left = std::fs::read_dir(&recovery).unwrap().map(|file| file.unwrap().path());
+        for path in left.filter(|path| path.extension().is_some_and(|e| e == "drawer")) {
+            assert_eq!(project::open(&path, desk()).unwrap().document.width(), 800);
+        }
+    }
+
+    /// A big file, or one from the cloud, takes a while. A place that is chosen meanwhile is for
+    /// the drawing that was there.
+    #[test]
+    fn a_file_that_arrives_while_a_place_is_chosen_waits_for_the_answer() {
+        for export in [false, true] {
+            let folder = Folder::new(if export { "exported-loading" } else { "chosen-loading" });
+            let [dog, chosen] = ["dog.drawer", "chosen"].map(|name| folder.0.join(name));
+            project::save(&Document::new(800, 600).unwrap(), &desk(), &dog, None).unwrap();
+            let mut drawer = start([900, 600]);
+            drawer.crew.studio.hear(Message::OpenFrom(Some(dog)));
+            let arrived = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+            if export {
+                act(&mut drawer, Action::Export);
+                act(&mut drawer, Action::Answer(Answer::Export { paper: true }));
+            } else {
+                act(&mut drawer, Action::Save);
+            }
+            assert!(drawer.crew.studio.wish().is_some());
+            drawer.crew.studio.hear(arrived);
+            let width = if export {
+                let file = chosen.with_extension("png");
+                drawer.crew.studio.hear(Message::ExportTo(Some(file.clone())));
+                let done = drawer.wait_for(|m| matches!(m, Message::Exported { .. })).unwrap();
+                drawer.crew.studio.hear(done);
+                project::open_picture(&file).unwrap().width()
+            } else {
+                let file = chosen.with_extension(project::EXTENSION);
+                drawer.save(&file).unwrap();
+                project::open(&file, desk()).unwrap().document.width()
+            };
+            assert_eq!(width, 900, "the other drawing went to the chosen place");
+            // Then it takes its place after all.
+            let begun = Instant::now();
+            while drawer.crew.studio.title() != "dog - Drawer" {
+                assert!(begun.elapsed() < PATIENCE);
+                drawer.document().unwrap();
+            }
+            drawer.crew.stop();
+        }
+    }
+
+    /// The same with a question of Drawer itself.
+    #[test]
+    fn a_file_that_arrives_while_a_question_is_open_waits_for_the_answer() {
+        for closes in [true, false] {
+            let folder = Folder::new(if closes { "asked-loading" } else { "stays-loading" });
+            let [dog, mine] = ["dog.drawer", "mine.drawer"].map(|name| folder.0.join(name));
+            project::save(&Document::new(800, 600).unwrap(), &desk(), &dog, None).unwrap();
+            let mut drawer = start([900, 600]);
+            scribble(&mut drawer, 1);
+            drawer.crew.studio.open_this(dog);
+            act(&mut drawer, Action::Answer(Answer::DontSave));
+            let arrived = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+            // It takes too long, and the user thinks again.
+            drawer.crew.studio.close();
+            assert_eq!(question(&drawer), Some(Question::Unsaved));
+            drawer.crew.studio.hear(arrived);
+            assert_eq!(question(&drawer), Some(Question::Unsaved));
+            if closes {
+                act(&mut drawer, Action::Answer(Answer::Save));
+                assert!(matches!(drawer.crew.studio.wish(), Some(Wish::AskWhereToSave { .. })));
+                drawer.save(&mine).unwrap();
+                assert_eq!(drawer.crew.studio.wish(), Some(Wish::Close));
+                assert_eq!(project::open(&mine, desk()).unwrap().document.width(), 900);
+            } else {
+                act(&mut drawer, Action::Answer(Answer::Cancel));
+                assert_eq!(drawer.crew.studio.title(), "dog - Drawer");
+                assert_eq!(drawer.crew.studio.wish(), None);
+            }
+            drawer.crew.stop();
+        }
+    }
+
+    /// "Restore" and at once Cmd+Q, before the drawing is back. The next start offers it again.
+    #[test]
+    fn what_is_restored_too_late_is_there_the_next_time() {
+        let folder = Folder::new("restored-too-late");
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        drawer.crew.studio.close();
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::Close));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        drawer.crew.studio.hear(Message::Tick);
+        drawer.crew.stop();
+        assert!(folder.0.join("recovery").join("1-1.drawer").exists());
+    }
+
+    #[test]
+    fn what_is_drawn_during_a_save_stays_in_the_autosave() {
+        let folder = Folder::new("drawn-while-saving");
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        scribble(&mut drawer, 1);
+        drawer.crew.studio.hear(Message::SaveTo(Some(folder.0.join("a.drawer"))));
+        let saved = drawer.wait_for(|m| matches!(m, Message::Saved { .. })).unwrap();
+        scribble(&mut drawer, 1);
+        autosave(&mut drawer);
+        let (now, _) = drawer.document().unwrap();
+        drawer.crew.studio.hear(saved);
+        // Drawer crashes right after that, so this can't wait for the next autosave.
+        let soon = Duration::from_secs(5);
+        drawer.wait_up_to(soon, |m| matches!(m, Message::Recovered(_))).unwrap();
+        let files = std::fs::read_dir(folder.0.join("recovery")).unwrap();
+        let mut files = files.map(|file| file.unwrap().path());
+        let left = files.find(|path| path.extension().is_some_and(|e| e == "drawer")).unwrap();
+        assert!(same(&project::open(&left, desk()).unwrap().document, &now));
+        drawer.crew.stop();
+    }
+
+    /// "Restore" and at once Cmd+O. What comes back meanwhile is not thrown away without asking.
+    #[test]
+    fn what_is_restored_while_a_file_is_chosen_is_not_thrown_away() {
+        let folder = Folder::new("restored-while-choosing");
+        let dog = folder.0.join("dog.drawer");
+        project::save(&Document::new(700, 500).unwrap(), &desk(), &dog, None).unwrap();
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        act(&mut drawer, Action::Open);
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::AskWhatToOpen));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        drawer.crew.studio.hear(Message::OpenFrom(Some(dog)));
+        let opened = drawer.wait_for(|m| matches!(m, Message::Opened { .. })).unwrap();
+        drawer.crew.studio.hear(opened);
+        assert_eq!(question(&drawer), Some(Question::Unsaved));
+        assert_eq!(drawer.document().unwrap().0.width(), 800);
+        drawer.crew.stop();
+    }
+
+    /// The panels learn in their own time that a question is gone, and until then nothing can be
+    /// drawn. No news is read here: the restored drawing has to stay on its way.
+    fn draw_after_the_question(drawer: &mut Headless) {
+        let begun = Instant::now();
+        while !drawer.crew.studio.is_unsaved() {
+            assert!(begun.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(2));
+            scribble(drawer, 1);
+        }
+    }
+
+    /// "Restore" and at once Cmd+N. "Create" must not throw away what comes back meanwhile.
+    #[test]
+    fn what_is_restored_while_a_new_size_is_asked_is_not_thrown_away() {
+        let folder = Folder::new("restored-while-new");
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        act(&mut drawer, Action::New);
+        assert!(matches!(question(&drawer), Some(Question::NewSize(_))));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        act(&mut drawer, Action::Answer(Answer::Create([500, 400])));
+        assert_eq!(drawer.document().unwrap().0.width(), 800, "the restored drawing is gone");
+        drawer.crew.stop();
+    }
+
+    /// A line is drawn before the drawing is back, and Cmd+Q asks about it. The autosave that
+    /// comes while the question is open is about that line, not about what was restored.
+    #[test]
+    fn what_is_restored_and_still_waits_is_not_deleted_by_an_autosave() {
+        let folder = Folder::new("restored-and-waiting");
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        draw_after_the_question(&mut drawer);
+        drawer.crew.studio.close();
+        assert_eq!(question(&drawer), Some(Question::Unsaved));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        autosave(&mut drawer);
+        act(&mut drawer, Action::Answer(Answer::DontSave));
+        assert_eq!(drawer.crew.studio.wish(), Some(Wish::Close));
+        drawer.crew.stop();
+        let left = folder.0.join("recovery").join("1-1.drawer");
+        assert!(left.exists(), "the drawing from before the crash is gone for good");
+    }
+
+    /// The same line, and nothing is asked: it must not be replaced without a word.
+    #[test]
+    fn what_is_restored_does_not_replace_a_line_drawn_meanwhile() {
+        let folder = Folder::new("restored-over-a-line");
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        draw_after_the_question(&mut drawer);
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        assert_eq!(drawer.document().unwrap().0.width(), 1700, "the line is gone unasked");
+        assert!(matches!(question(&drawer), Some(Question::Problem(_))));
+        autosave(&mut drawer);
+        drawer.crew.studio.rescue();
+        drawer.crew.stop();
+        // Both are there for the next start.
+        assert!(folder.0.join("recovery").join("1-1.drawer").exists());
+        assert_eq!(recovery_files(&folder), 4);
+    }
+
+    /// Once an autosave holds it, nobody needs the old one, which would be offered at each start.
+    #[test]
+    fn what_is_restored_is_not_offered_again() {
+        let folder = Folder::new("restored-once");
+        let mut drawer = crashed(&folder, "");
+        act(&mut drawer, Action::Answer(Answer::Restore));
+        let restored = drawer.wait_for(|m| matches!(m, Message::Restored { .. })).unwrap();
+        drawer.crew.studio.hear(restored);
+        let done = drawer.wait_for(|m| matches!(m, Message::Recovered(_))).unwrap();
+        assert!(matches!(done, Message::Recovered(Ok(()))));
+        assert!(!folder.0.join("recovery").join("1-1.drawer").exists());
+        assert_eq!(recovery_files(&folder), 2); // The new one and its lock.
+        drawer.crew.stop();
+    }
+
+    /// What a crash finds has to be what was noted before.
+    #[test]
+    fn an_autosave_notes_which_file_it_knows() {
+        let folder = Folder::new("noted");
+        let file = folder.0.join("cat.drawer");
+        let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        for _ in 0..2 {
+            drawer.save(&file).unwrap();
+            scribble(&mut drawer, 1);
+            autosave(&mut drawer);
+            let note = project::open(&file, desk()).unwrap().saved.note();
+            let lock = std::fs::read_dir(folder.0.join("recovery")).unwrap();
+            let lock = lock.map(|file| file.unwrap().path());
+            let lock = lock.into_iter().find(|path| path.extension().unwrap() == "lock").unwrap();
+            let text = std::fs::read_to_string(lock).unwrap();
+            assert_eq!(text, format!("{}\0{note}", file.display()));
+        }
+        drawer.crew.stop();
+    }
+
     #[test]
     fn recovery_files_go_when_everything_is_safe() {
         let folder = Folder::new("tidy");
         let mut drawer = Headless::start(SIZE, 1.0, &with_recovery(&folder)).unwrap();
+        // The thread for files makes the lock in its own time.
+        let begun = Instant::now();
+        while recovery_files(&folder) == 0 && begun.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         drawer.document().unwrap();
         drawer.crew.studio.autosave();
         drawer.document().unwrap();
@@ -1017,17 +1754,29 @@ mod tests {
     fn on_screen(drawer: &mut Headless, places: &[[f64; 2]]) -> Vec<[u8; 3]> {
         // The ring of the brush would be in the way.
         drawer.crew.studio.mouse(None, drawer.time);
-        drawer.settle().unwrap();
-        let places: Vec<_> = places.iter().map(|&place| to_window(drawer, place)).collect();
+        // Another tool can give the panels another size.
+        after_panels(drawer);
         // The next picture could have begun before the last thing was done. The one after it not.
-        let copy = || {
+        let copy = |drawer: &Headless| {
             let (sender, answer) = channel();
             lock(&drawer.crew.shared().show).copy = Some(sender);
             drawer.crew.shared().bell.ring(crate::shared::Rung::Once);
             answer.recv_timeout(PATIENCE).unwrap()
         };
-        copy();
-        let colors = copy();
+        let view = |drawer: &Headless| lock(&drawer.crew.shared().show).motion.view();
+        let begun = Instant::now();
+        let (places, colors) = loop {
+            drawer.settle().unwrap();
+            let before = view(drawer);
+            let places: Vec<_> = places.iter().map(|&place| to_window(drawer, place)).collect();
+            copy(drawer);
+            let colors = copy(drawer);
+            // If the panels just got another size, the drawing moved to fit between them.
+            if view(drawer) == before {
+                break (places, colors);
+            }
+            assert!(begun.elapsed() < PATIENCE, "the drawing never stood still");
+        };
         let color = |[x, y]: [f64; 2]| {
             let at = (y as usize * SIZE[0] as usize + x as usize) * 3;
             [colors[at], colors[at + 1], colors[at + 2]]
@@ -1151,11 +1900,16 @@ mod tests {
         let seen = on_screen(&mut drawer, &[[700.0, 520.0], [700.0, 650.0]]);
         assert_eq!(seen, [white, RED]);
         assert!(!lock(&drawer.crew.shared().status).has_selection);
-        // A click with a selecting tool selects nothing.
-        act(&mut drawer, Action::Edit(Edit::SelectAll));
-        act(&mut drawer, Action::Use(Tool::Box));
-        drag(&mut drawer, &[[700.0, 520.0]]);
-        assert!(drawer.document().unwrap().0.selection.is_none());
+        // A click with a selecting tool selects nothing, also if the hand shakes a little.
+        for tool in [Tool::Box, Tool::Lasso] {
+            for click in [&[[700.0, 520.0]][..], &[[700.0, 520.0], [703.0, 520.0], [702.0, 522.0]]]
+            {
+                act(&mut drawer, Action::Edit(Edit::SelectAll));
+                act(&mut drawer, Action::Use(tool));
+                drag(&mut drawer, click);
+                assert!(drawer.document().unwrap().0.selection.is_none(), "{tool:?} {click:?}");
+            }
+        }
         drawer.crew.stop();
     }
 
@@ -1408,6 +2162,9 @@ mod tests {
                 .zip([500, 200, 1100, 1000])
                 .all(|(a, b)| a.abs_diff(b) <= 1)
         );
+        // A click beside it is no new box.
+        drag(&mut drawer, &[[300.0, 900.0], [303.0, 898.0]]);
+        assert_eq!(frame(&drawer), Some([left, top, right, bottom]));
         // What will be gone is dark.
         let seen = on_screen(&mut drawer, &[[800.0, 300.0], [300.0, 300.0], [300.0, 900.0]]);
         assert_eq!(seen[0], RED);
@@ -1562,6 +2319,272 @@ mod tests {
         picture(&mut drawer);
         assert!(matches!(question(&drawer), Some(Question::Problem(_))));
         assert_eq!(size(&drawer), [600, 400]);
+        drawer.crew.stop();
+    }
+
+    /// Something is lifted while its colors change. On a layer that is see-through, or that mixes
+    /// with the others, what stays below would be seen too.
+    #[test]
+    fn new_colors_look_the_same_on_any_layer() {
+        let mut drawer = start([1000, 800]);
+        paint(&mut drawer, [220, 160, 90]);
+        drawer.line(&[[300.0, 200.0], [300.0, 600.0]], [9000.0; 2]);
+        act(&mut drawer, Action::Edit(Edit::NewLayer));
+        paint(&mut drawer, [90, 60, 150]);
+        drawer.line(&[[100.0, 400.0], [900.0, 400.0]], [9000.0; 2]);
+        // The edge of the selection goes through some of the tiles.
+        let corners = vec![[0.0, 0.0], [450.0, 0.0], [450.0, 800.0], [0.0, 800.0]];
+        let join = canvas::Join::Replace;
+        act(&mut drawer, Action::Edit(Edit::Select { corners, join }));
+        let id = drawer.document().unwrap().0.active_layer().info.id;
+        let places = [200.0, 300.0, 400.0, 440.0, 460.0, 600.0].map(|x| [x, 400.0]);
+        for blend in canvas::Blend::ALL {
+            for opacity in [1.0, 0.5] {
+                act(&mut drawer, Action::Edit(Edit::Blend(id, blend)));
+                act(&mut drawer, Action::Edit(Edit::Opacity(id, opacity)));
+                act(&mut drawer, Action::Use(Tool::Adjust));
+                drawer.document().unwrap();
+                lock(&drawer.crew.shared().settings).adjust.hue = 90.0;
+                let shown = on_screen(&mut drawer, &places);
+                act(&mut drawer, Action::PutDown);
+                let after = on_screen(&mut drawer, &places);
+                let same = shown.iter().zip(&after).all(|(shown, after)| near(*shown, *after));
+                assert!(same, "{blend:?} {opacity}: {shown:?} {after:?}");
+                act(&mut drawer, Action::Undo);
+            }
+        }
+        drawer.crew.stop();
+    }
+
+    /// Numbers that only look random and are the same every time, so that a failure comes back.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, count: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % count
+        }
+
+        fn one_of<T: Clone, const N: usize>(&mut self, all: [T; N]) -> T {
+            all[self.below(N as u64) as usize].clone()
+        }
+
+        fn place(&mut self, size: [u32; 2]) -> [f64; 2] {
+            size.map(|side| self.below(side.into()) as f64)
+        }
+    }
+
+    /// One of the things that somebody does to a drawing.
+    fn anything(drawer: &mut Headless, dice: &mut Dice) {
+        let size = size(drawer);
+        let layers = lock(&drawer.crew.shared().status).layers.clone();
+        let id = layers[dice.below(layers.len() as u64) as usize].id;
+        let new_size = [200 + dice.below(200) as u32, 150 + dice.below(150) as u32];
+        let edit = match dice.below(17) {
+            0 if layers.len() < 5 => dice.one_of([Edit::NewLayer, Edit::CopyLayer]),
+            1 => dice.one_of([Edit::DeleteLayer, Edit::MergeDown, Edit::Clear]),
+            2 => Edit::MoveLayer(id, dice.below(layers.len() as u64) as usize),
+            3 => Edit::Name(id, dice.below(3).to_string()),
+            4 => dice.one_of([Edit::Show(id, false), Edit::Show(id, true)]),
+            5 => dice.one_of([Edit::Lock(id, true), Edit::Lock(id, false)]),
+            6 => Edit::Blend(id, dice.one_of(canvas::Blend::ALL)),
+            7 => dice.one_of([Edit::SelectAll, Edit::SelectNothing, Edit::InvertSelection]),
+            // A slider that is dragged.
+            8 => {
+                for _ in 0..3 {
+                    let much = dice.below(5) as f32 / 4.0;
+                    act(drawer, Action::Edit(Edit::Opacity(id, much)));
+                }
+                return;
+            }
+            9 => return act(drawer, Action::Activate(id)),
+            10 => return act(drawer, Action::FillSelection),
+            11 => return act(drawer, dice.one_of([Action::Undo, Action::Redo])),
+            // A selection, a filled area or a line.
+            12 | 13 => {
+                let color = [0; 3].map(|_| dice.below(256) as u8);
+                let erases = dice.below(4) == 0;
+                lock(&drawer.crew.shared().settings).brush =
+                    brush::Brush { erases, ..brush::Brush::ink(40.0, color) };
+                let tools =
+                    [Tool::Draw, Tool::Draw, Tool::Lasso, Tool::Box, Tool::Fill, Tool::Wand];
+                act(drawer, Action::Use(dice.one_of(tools)));
+                let places = [dice.place(size), dice.place(size), dice.place(size)];
+                return drag(drawer, &places);
+            }
+            // Something is lifted, recolored or cut, and then done, dropped, undone or left.
+            14 => {
+                let tool = dice.one_of([Tool::Move, Tool::Adjust, Tool::Crop]);
+                act(drawer, Action::Use(tool));
+                drawer.document().unwrap();
+                lock(&drawer.crew.shared().settings).adjust.hue = dice.below(360) as f32 - 180.0;
+                let corner = [0.0; 2];
+                let inward = [size[0] as f64 / 5.0, size[1] as f64 / 5.0];
+                if tool == Tool::Crop {
+                    drag(drawer, &[corner, inward]);
+                } else {
+                    let line = [dice.place(size), dice.place(size)];
+                    drag(drawer, &line);
+                }
+                let ends = [Action::PutDown, Action::PutBack, Action::Undo, Action::Brush];
+                return act(drawer, dice.one_of(ends));
+            }
+            // Another size, also while a picture arrives after it was asked for.
+            15 => {
+                act(drawer, Action::Resize);
+                drawer.document().unwrap();
+                if dice.below(2) == 0 {
+                    arrive(drawer);
+                    drawer.document().unwrap();
+                }
+                return act(drawer, Action::Answer(Answer::Resize(new_size)));
+            }
+            16 => return arrive(drawer),
+            _ => return,
+        };
+        act(drawer, Action::Edit(edit));
+    }
+
+    /// A part of the drawing arrives as a picture that is added.
+    fn arrive(drawer: &mut Headless) {
+        let part = drawer.document().unwrap().0.cropped([0, 0, 90, 70]);
+        drawer.crew.studio.hear(Message::Picture {
+            path: "part.png".into(),
+            result: Ok(Box::new(part)),
+            place: true,
+        });
+    }
+
+    /// Looks at the drawing: a state has to be the same whenever it is there again.
+    fn look(drawer: &mut Headless, states: &mut HashMap<u64, Document>) -> u64 {
+        let (document, state) = drawer.document().unwrap();
+        let first = states.entry(state).or_insert_with(|| document.clone());
+        assert!(
+            same(first, &document) && first.selection == document.selection,
+            "state {state} came back different"
+        );
+        state
+    }
+
+    #[test]
+    fn whatever_was_done_comes_back_exactly_with_undo_and_redo() {
+        for seed in 1..=4_u64 {
+            println!("seed {seed}");
+            let mut drawer = start([300, 200]);
+            let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut states = HashMap::new();
+            look(&mut drawer, &mut states);
+            for _ in 0..80 {
+                anything(&mut drawer, &mut dice);
+                look(&mut drawer, &mut states);
+            }
+            // Puts down whatever is still lifted. Then to the newest state, back to the first
+            // one, and forward again.
+            act(&mut drawer, Action::Brush);
+            let mut ends = Vec::new();
+            for (step, forward) in
+                [(Action::Redo, true), (Action::Undo, false), (Action::Redo, true)]
+            {
+                loop {
+                    let state = look(&mut drawer, &mut states);
+                    let status = lock(&drawer.crew.shared().status).clone();
+                    if !(if forward { status.can_redo } else { status.can_undo }) {
+                        ends.push(state);
+                        break;
+                    }
+                    act(&mut drawer, step.clone());
+                }
+            }
+            assert_eq!(ends[1], 0, "not back at the beginning");
+            assert_eq!(ends[0], ends[2], "not forward again");
+            drawer.crew.stop();
+        }
+    }
+
+    #[test]
+    fn whoever_draws_does_not_write_any_more() {
+        let mut drawer = start([1000, 800]);
+        let shared = Arc::clone(drawer.crew.shared());
+        let button = |pos: [f32; 2], pressed| {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            egui::Event::PointerButton { pos: pos.into(), button, pressed, modifiers }
+        };
+        let mut tell = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            drawer.crew.shared().to_panels(panel_thread::PanelEvent::Input(Box::new(input)));
+            after_panels(&mut drawer);
+        };
+        let typing = || lock(&shared.show).typing;
+        let [left, top, right, bottom] = lock(&shared.show).region.map(|side| side as f32);
+        // Down through the layers, until there is a field to write into.
+        let mut place = [right + 70.0, top + 30.0];
+        while !typing() {
+            assert!(place[1] < bottom, "there is no field");
+            place[1] += 6.0;
+            tell(vec![egui::Event::PointerMoved(place.into()), button(place, true)]);
+            tell(vec![button(place, false)]);
+        }
+        // A line is no click, and that is all that egui looks for.
+        let (from, to) = ([left + 100.0, top + 100.0], [left + 300.0, top + 200.0]);
+        tell(vec![egui::Event::PointerMoved(from.into()), button(from, true)]);
+        assert!(!typing());
+        tell(vec![egui::Event::PointerMoved(to.into())]);
+        tell(vec![button(to, false)]);
+        assert!(!typing());
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_new_size_puts_down_a_picture_that_arrived_while_it_was_asked() {
+        let folder = Folder::new("late");
+        let photo = folder.0.join("big.png");
+        let colors: Vec<u8> = (0..600 * 400).flat_map(|_| BLUE).collect();
+        write_png(&photo, [600, 400], &colors).unwrap();
+        let mut drawer = start([1000, 800]);
+        paint(&mut drawer, RED);
+        drawer.line(&[[900.0, 700.0], [950.0, 750.0]], [5000.0; 2]);
+        // A big picture takes a moment, and the size is asked before it is there.
+        drawer.crew.studio.dropped(photo);
+        let late = drawer.wait_for(|m| matches!(m, Message::Picture { .. })).unwrap();
+        act(&mut drawer, Action::Resize);
+        drawer.document().unwrap();
+        drawer.crew.studio.hear(late);
+        drawer.document().unwrap();
+        assert_eq!(tool(&drawer), Tool::Move);
+        assert!(matches!(question(&drawer), Some(Question::Resize(_))));
+        act(&mut drawer, Action::Answer(Answer::Resize([300, 200])));
+        assert_eq!(tool(&drawer), Tool::Draw);
+        // Done, in case it were still in the hand.
+        act(&mut drawer, Action::PutDown);
+        let (document, _) = drawer.document().expect("the painter goes on");
+        assert_eq!([document.width(), document.height()], [300, 200]);
+        assert_eq!(document.layers.len(), 2);
+        assert_eq!(on_paper(&document, [150.0, 100.0]), BLUE);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_picture_is_added_whole_although_something_is_selected() {
+        let folder = Folder::new("selected");
+        let photo = folder.0.join("cat.png");
+        let colors: Vec<u8> = (0..600 * 400).flat_map(|_| BLUE).collect();
+        write_png(&photo, [600, 400], &colors).unwrap();
+        let mut drawer = start([1000, 800]);
+        let corners = vec![[400.0, 300.0], [500.0, 300.0], [500.0, 450.0], [400.0, 450.0]];
+        act(&mut drawer, Action::Edit(Edit::Select { corners, join: canvas::Join::Replace }));
+        drawer.crew.studio.dropped(photo);
+        picture(&mut drawer);
+        drawer.document().unwrap();
+        let lifted = lock(&drawer.crew.shared().show).lifted.unwrap();
+        assert_eq!(lifted.bounds, [200, 200, 800, 600]);
+        // One step back, and what was selected is so again.
+        act(&mut drawer, Action::PutBack);
+        assert!(drawer.document().unwrap().0.selection.is_none());
+        act(&mut drawer, Action::Undo);
+        assert!(drawer.document().unwrap().0.selection.is_some());
         drawer.crew.stop();
     }
 
@@ -1825,6 +2848,7 @@ mod tests {
             drawer.crew.studio.wheel(turn, Instant::now());
             drawer.crew.studio.held.shift = false;
             drawer.crew.studio.wheel(steps, Instant::now());
+            after_panels(&mut drawer);
             drawer.settle().unwrap();
             let [left, top, right, bottom] =
                 lock(&drawer.crew.shared().show).region.map(|side| side as usize);
@@ -1848,6 +2872,7 @@ mod tests {
             drawer.line(&[[0.0, y], [1700.0, y]], [30_000.0; 2]);
         }
         drawer.hand(Hand::Move([1.0, 1.0]));
+        after_panels(&mut drawer);
         drawer.settle().unwrap();
         let show = |drawer: &Headless| {
             let show = lock(&drawer.crew.shared().show);
@@ -1861,6 +2886,315 @@ mod tests {
         for [x, y] in places {
             let at = (y as usize * SIZE[0] as usize + x as usize) * 3;
             assert_eq!(colors[at..at + 3], [250, 200, 20], "{x}, {y}");
+        }
+    }
+
+    // Two fingers on the trackpad of a Mac.
+
+    fn view(drawer: &Headless) -> View {
+        lock(&drawer.crew.shared().show).motion.view()
+    }
+
+    fn fitted(drawer: &Headless) -> bool {
+        lock(&drawer.crew.shared().show).fitted
+    }
+
+    /// Whether the whole drawing fills the space between the panels, as at the start.
+    fn shows_all(drawer: &Headless) -> bool {
+        let show = lock(&drawer.crew.shared().show);
+        show.motion.view() == crate::motion::fit(show.size, show.region, show.window())
+    }
+
+    /// Waits until the panels have seen all that was done. Their size can change with it, and
+    /// then a drawing that fills the window moves to fit between them.
+    fn after_panels(drawer: &mut Headless) {
+        drawer.document().unwrap();
+        // The first answer could be from a look that had begun before.
+        for _ in 0..2 {
+            drawer.crew.shared().refresh_panels();
+            let news = drawer.wait_for(|message| matches!(message, Message::Panels { .. }));
+            drawer.crew.studio.hear(news.unwrap());
+        }
+    }
+
+    /// A drawing with the pointer at this place, and the panels at their sizes.
+    fn pointing(window: [f64; 2]) -> Headless {
+        let mut drawer = start([1700, 1600]);
+        drawer.hand(Hand::Move(window));
+        after_panels(&mut drawer);
+        drawer
+    }
+
+    /// The place of the drawing that is at this place of the window.
+    fn under(drawer: &Headless, window: [f64; 2]) -> [f64; 2] {
+        view(drawer).to_canvas(window, SIZE.map(f64::from))
+    }
+
+    /// Where the window shows this place of the drawing.
+    fn seen(drawer: &Headless, place: [f64; 2]) -> [f64; 2] {
+        view(drawer).to_window(place, SIZE.map(f64::from))
+    }
+
+    fn swipe(drawer: &mut Headless, by: [f64; 2], phase: TouchPhase) {
+        drawer.crew.studio.swipe(by, phase, false, false, drawer.time);
+    }
+
+    /// What the system goes on with after the fingers are gone.
+    fn going_on(drawer: &mut Headless, by: [f64; 2], phase: TouchPhase) {
+        drawer.crew.studio.swipe(by, phase, true, false, drawer.time);
+    }
+
+    /// Fingers that turn by these degrees, one report after the other, and lift.
+    fn turn(drawer: &mut Headless, degrees: &[f64]) {
+        for (i, &degrees) in degrees.iter().enumerate() {
+            let phase = if i == 0 { TouchPhase::Started } else { TouchPhase::Moved };
+            drawer.crew.studio.rotate(degrees, phase, drawer.time);
+        }
+        drawer.crew.studio.rotate(0.0, TouchPhase::Ended, drawer.time);
+        drawer.settle().unwrap();
+    }
+
+    /// Everything that fingers can do with a trackpad.
+    fn all_gestures(drawer: &mut Headless) {
+        for (command, shift) in [(false, false), (true, false), (false, true)] {
+            drawer.crew.studio.held.shift = shift;
+            for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+                drawer.crew.studio.swipe([9.0, 30.0], phase, false, command, drawer.time);
+            }
+            drawer.crew.studio.held.shift = false;
+            going_on(drawer, [9.0, 30.0], TouchPhase::Started);
+            going_on(drawer, [9.0, 30.0], TouchPhase::Ended);
+        }
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            drawer.crew.studio.pinch(0.25, phase);
+            drawer.crew.studio.rotate(20.0, phase, drawer.time);
+        }
+        drawer.crew.studio.double_tap(drawer.time);
+    }
+
+    #[test]
+    fn two_fingers_move_the_drawing_exactly_as_far_as_they_go() {
+        let window = [600.0, 400.0];
+        let mut drawer = pointing(window);
+        let (before, place) = (view(&drawer), under(&drawer, window));
+        // Fingers that only rest change nothing.
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Started);
+        assert!(fitted(&drawer));
+        swipe(&mut drawer, [40.0, -25.0], TouchPhase::Moved);
+        swipe(&mut drawer, [10.0, 5.0], TouchPhase::Ended);
+        assert!(distance(seen(&drawer, place), [650.0, 380.0]) < 1e-6);
+        // At once, without gliding on by itself.
+        assert!(!lock(&drawer.crew.shared().show).motion.is_moving());
+        going_on(&mut drawer, [7.0, 3.0], TouchPhase::Started);
+        going_on(&mut drawer, [1.0, 1.0], TouchPhase::Moved);
+        going_on(&mut drawer, [0.0; 2], TouchPhase::Ended);
+        assert!(distance(seen(&drawer, place), [658.0, 384.0]) < 1e-6);
+        assert_eq!((view(&drawer).zoom, view(&drawer).angle), (before.zoom, 0.0));
+        assert!(!fitted(&drawer));
+        assert_eq!(drawer.document().unwrap().1, 0);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn two_fingers_with_cmd_zoom_and_with_shift_turn_at_the_pointer() {
+        let window = [700.0, 300.0];
+        let mut drawer = pointing(window);
+        let (before, place) = (view(&drawer), under(&drawer, window));
+        // As far as one step of the wheel away from the user: bigger.
+        drawer.crew.studio.swipe([0.0, 50.0], TouchPhase::Started, false, true, drawer.time);
+        assert!((view(&drawer).zoom / before.zoom - 1.2).abs() < 1e-9);
+        drawer.crew.studio.swipe([0.0; 2], TouchPhase::Ended, false, true, drawer.time);
+        // The system goes on with zooming, even after `Cmd` is let go.
+        going_on(&mut drawer, [0.0, 50.0], TouchPhase::Started);
+        assert!((view(&drawer).zoom / before.zoom - 1.44).abs() < 1e-9);
+        assert_eq!(view(&drawer).angle, 0.0);
+        assert!(distance(seen(&drawer, place), window) < 1e-6);
+        // With `Shift` they turn, as the wheel does, also if the system says "sideways".
+        drawer.crew.studio.held.shift = true;
+        for by in [[0.0, 50.0], [50.0, 0.0]] {
+            let angle = view(&drawer).angle;
+            swipe(&mut drawer, by, TouchPhase::Started);
+            swipe(&mut drawer, [0.0; 2], TouchPhase::Ended);
+            assert!((view(&drawer).angle - angle + std::f64::consts::PI / 12.0).abs() < 1e-9);
+        }
+        assert!(distance(seen(&drawer, place), window) < 1e-6);
+        assert!((view(&drawer).zoom / before.zoom - 1.44).abs() < 1e-9);
+        let angle = view(&drawer).angle;
+        drawer.crew.studio.wheel(1.0, Instant::now());
+        drawer.settle().unwrap();
+        assert!(view(&drawer).angle < angle);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn the_drawing_follows_pinching_and_turning_fingers() {
+        let window = [500.0, 450.0];
+        let mut drawer = pointing(window);
+        let place = under(&drawer, window);
+        // A place of the drawing to the right of the pointer.
+        let right = under(&drawer, [600.0, 450.0]);
+        // Fingers apart: bigger, and that place goes farther out.
+        drawer.crew.studio.pinch(0.5, TouchPhase::Started);
+        assert!(distance(seen(&drawer, right), [650.0, 450.0]) < 1e-6);
+        for by in [f64::NAN, -1.0, -3.0] {
+            drawer.crew.studio.pinch(by, TouchPhase::Moved);
+        }
+        drawer.crew.studio.pinch(-0.2, TouchPhase::Ended);
+        assert!(distance(seen(&drawer, right), [620.0, 450.0]) < 1e-6);
+        // Counterclockwise: the place to the right goes up.
+        drawer.crew.studio.rotate(30.0, TouchPhase::Started, drawer.time);
+        let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+        let up = [window[0] + 120.0 * cos, window[1] - 120.0 * sin];
+        assert!(distance(seen(&drawer, right), up) < 1e-6);
+        drawer.crew.studio.rotate(f64::NAN, TouchPhase::Moved, drawer.time);
+        drawer.crew.studio.rotate(0.0, TouchPhase::Ended, drawer.time);
+        assert!(distance(seen(&drawer, place), window) < 1e-6);
+        assert!(distance(seen(&drawer, right), up) < 1e-6);
+        assert!(!fitted(&drawer));
+        assert_eq!(drawer.document().unwrap().1, 0);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_turn_that_ends_nearly_straight_becomes_exactly_straight() {
+        let window = [500.0, 450.0];
+        let mut drawer = pointing(window);
+        let place = under(&drawer, window);
+        turn(&mut drawer, &[1.0, 1.5]);
+        assert_eq!(view(&drawer).angle, 0.0);
+        assert!(distance(seen(&drawer, place), window) < 1e-6);
+        // Farther than that, it stays turned, as wanted.
+        turn(&mut drawer, &[-6.0, -4.0]);
+        assert!((view(&drawer).angle.to_degrees() - 10.0).abs() < 1e-9);
+        turn(&mut drawer, &[9.0]);
+        assert_eq!(view(&drawer).angle, 0.0);
+        // Two fingers with `Shift`, and what the system goes on with.
+        drawer.crew.studio.held.shift = true;
+        swipe(&mut drawer, [0.0, -5.0], TouchPhase::Started);
+        assert!(view(&drawer).angle > 0.01);
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Ended);
+        drawer.settle().unwrap();
+        assert_eq!(view(&drawer).angle, 0.0);
+        going_on(&mut drawer, [0.0, -5.0], TouchPhase::Started);
+        assert!(view(&drawer).angle > 0.01);
+        going_on(&mut drawer, [0.0; 2], TouchPhase::Ended);
+        drawer.settle().unwrap();
+        assert_eq!(view(&drawer).angle, 0.0);
+        drawer.crew.studio.held.shift = false;
+        // Resting fingers, moving and pinching straighten nothing.
+        lock(&drawer.crew.shared().show).motion.twist(0.02, window, SIZE.map(f64::from));
+        turn(&mut drawer, &[0.0]);
+        swipe(&mut drawer, [30.0, 0.0], TouchPhase::Started);
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Ended);
+        drawer.crew.studio.pinch(0.1, TouchPhase::Started);
+        drawer.crew.studio.pinch(0.0, TouchPhase::Ended);
+        drawer.settle().unwrap();
+        assert_eq!(view(&drawer).angle, 0.02);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn gestures_over_the_panels_or_a_question_move_nothing() {
+        let canvas = [600.0, 400.0];
+        let mut drawer = pointing(canvas);
+        for panel in [[300.0, 5.0], [300.0, 795.0]] {
+            drawer.hand(Hand::Move(panel));
+            all_gestures(&mut drawer);
+            // It began beside the drawing, so also what comes of it over the drawing is not for it.
+            drawer.hand(Hand::Move(canvas));
+            going_on(&mut drawer, [9.0, 30.0], TouchPhase::Moved);
+        }
+        act(&mut drawer, Action::New);
+        after_panels(&mut drawer);
+        all_gestures(&mut drawer);
+        act(&mut drawer, Action::Answer(Answer::Cancel));
+        after_panels(&mut drawer);
+        assert!(shows_all(&drawer) && fitted(&drawer));
+        // And the other way: what began on the drawing waits while the pointer is over a panel.
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Started);
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Ended);
+        going_on(&mut drawer, [0.0; 2], TouchPhase::Started);
+        drawer.hand(Hand::Move([300.0, 5.0]));
+        going_on(&mut drawer, [20.0, 0.0], TouchPhase::Moved);
+        assert!(shows_all(&drawer) && fitted(&drawer));
+        drawer.hand(Hand::Move(canvas));
+        going_on(&mut drawer, [20.0, 0.0], TouchPhase::Moved);
+        assert!(!fitted(&drawer));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn no_gesture_moves_the_drawing_while_the_hand_draws_or_just_after() {
+        let mut drawer = start([1700, 1600]);
+        drawer.hand(Hand::Move([600.0, 400.0]));
+        // A scroll that the system still goes on with when a stroke begins.
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Started);
+        swipe(&mut drawer, [5.0, 0.0], TouchPhase::Ended);
+        going_on(&mut drawer, [5.0, 0.0], TouchPhase::Started);
+        let still = view(&drawer);
+        drawer.hand(Hand::Down);
+        going_on(&mut drawer, [5.0, 0.0], TouchPhase::Moved);
+        drawer.hand(Hand::Up);
+        going_on(&mut drawer, [5.0, 0.0], TouchPhase::Moved);
+        going_on(&mut drawer, [5.0, 0.0], TouchPhase::Ended);
+        assert_eq!(view(&drawer), still);
+        // Fingers that were down before the stroke move nothing after it either.
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Started);
+        drawer.crew.studio.pinch(0.0, TouchPhase::Started);
+        drawer.crew.studio.rotate(0.0, TouchPhase::Started, drawer.time);
+        drawer.hand(Hand::Down);
+        drawer.hand(Hand::Up);
+        swipe(&mut drawer, [5.0, 0.0], TouchPhase::Moved);
+        drawer.crew.studio.pinch(0.5, TouchPhase::Moved);
+        drawer.crew.studio.rotate(10.0, TouchPhase::Moved, drawer.time);
+        assert_eq!(view(&drawer), still);
+        // Nothing that begins while the button is down, not even after it is up.
+        drawer.hand(Hand::Down);
+        all_gestures(&mut drawer);
+        swipe(&mut drawer, [0.0; 2], TouchPhase::Started);
+        drawer.hand(Hand::Up);
+        swipe(&mut drawer, [5.0, 0.0], TouchPhase::Moved);
+        swipe(&mut drawer, [5.0, 0.0], TouchPhase::Ended);
+        going_on(&mut drawer, [5.0, 0.0], TouchPhase::Started);
+        assert_eq!(view(&drawer), still);
+        // The next one works again.
+        swipe(&mut drawer, [5.0, 0.0], TouchPhase::Started);
+        assert_ne!(view(&drawer), still);
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_double_tap_shows_all_and_then_100_percent_at_the_pointer() {
+        let window = [700.0, 300.0];
+        let mut drawer = pointing(window);
+        drawer.crew.studio.pinch(1.0, TouchPhase::Started);
+        drawer.crew.studio.rotate(30.0, TouchPhase::Started, drawer.time);
+        drawer.crew.studio.double_tap(Instant::now());
+        drawer.settle().unwrap();
+        assert!(shows_all(&drawer) && fitted(&drawer));
+        after_panels(&mut drawer);
+        let place = under(&drawer, window);
+        drawer.crew.studio.double_tap(Instant::now());
+        drawer.settle().unwrap();
+        assert_eq!((view(&drawer).zoom, view(&drawer).angle), (1.0, 0.0));
+        // Within a pixel: at 100% the drawing lies on whole pixels of the screen.
+        assert!(distance(seen(&drawer, place), window) < 1.0);
+        assert!(!fitted(&drawer));
+        drawer.crew.stop();
+    }
+
+    #[test]
+    fn a_notch_of_a_mac_wheel_is_one_step_however_fast_it_spins() {
+        for (lines, step) in [
+            (0.1, 1.0),
+            (1.0, 1.0),
+            (12.5, 1.0),
+            (-0.1, -1.0),
+            (-30.0, -1.0),
+            (0.0, 0.0),
+            (f64::NAN, 0.0),
+        ] {
+            assert_eq!(crate::studio::notch(lines), step, "{lines}");
         }
     }
 }

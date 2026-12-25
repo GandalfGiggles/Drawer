@@ -1,6 +1,12 @@
 //! The window. Its thread only passes on what the user does, so it is never late.
 
+#[cfg(target_os = "macos")]
+use std::cell::Cell;
 use std::error::Error;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +17,8 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowExtMacOS;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Fullscreen, Theme, Window, WindowId};
 
@@ -18,6 +26,8 @@ use crate::crew::Crew;
 use crate::keys;
 use crate::options::Options;
 use crate::panel_thread::{self, PanelEvent};
+#[cfg(target_os = "macos")]
+use crate::platform::Scrolling;
 use crate::platform::{self, PenNews, Tablet};
 use crate::shared::{Rung, Tool, lock};
 use crate::studio::{Action, Button, Held, Message, Tell, Wish};
@@ -27,6 +37,9 @@ use crate::studio::{Action, Button, Held, Message, Tell, Wish};
 const APPEAR: Duration = Duration::from_millis(700);
 /// Trackpads count pixels instead of steps.
 const PIXELS_PER_STEP: f64 = 50.0;
+/// Some programs make the wheel of a Mac count in points too, about so many for a notch.
+#[cfg(target_os = "macos")]
+const POINTS_PER_NOTCH: f64 = 120.0;
 
 type Problem = Box<dyn Error>;
 
@@ -36,14 +49,22 @@ pub fn run(mut options: Options) -> Result<(), Problem> {
     }
     let (event_loop, tablet) = platform::event_loop()?;
     let proxy = event_loop.create_proxy();
-    let mut drawer = Drawer { options, proxy, tablet, open: None, result: Ok(()) };
+    #[cfg(target_os = "macos")]
+    let at_risk = platform::listen_to_system(&proxy);
+    let mut drawer = Drawer {
+        options,
+        proxy,
+        tablet,
+        open: None,
+        result: Ok(()),
+        #[cfg(target_os = "macos")]
+        at_risk,
+        #[cfg(target_os = "macos")]
+        early: None,
+    };
     event_loop.run_app(&mut drawer)?;
-    if let Some(mut open) = drawer.open {
-        if drawer.result.is_err() {
-            open.crew.studio.rescue();
-        }
-        open.crew.stop();
-    }
+    let failed = drawer.result.is_err();
+    drawer.shut_down(failed);
     drawer.result
 }
 
@@ -53,6 +74,24 @@ struct Drawer {
     tablet: Tablet,
     open: Option<Open>,
     result: Result<(), Problem>,
+    /// Whether unsaved work would be lost if the Mac ended the program now.
+    #[cfg(target_os = "macos")]
+    at_risk: Rc<Cell<bool>>,
+    /// A file that the Mac asked to open before there was a window.
+    #[cfg(target_os = "macos")]
+    early: Option<PathBuf>,
+}
+
+impl Drawer {
+    /// Ends every thread, but not before a save is finished. With `rescue`, unsaved work is kept
+    /// for the next start.
+    fn shut_down(&mut self, rescue: bool) {
+        let Some(mut open) = self.open.take() else { return };
+        if rescue {
+            open.crew.studio.rescue();
+        }
+        open.crew.stop();
+    }
 }
 
 /// Everything that exists while the window is open.
@@ -67,11 +106,14 @@ struct Open {
     title: String,
     /// The window is still invisible, and appears then.
     appear: Option<Instant>,
-    /// A window of the system asks for a file.
-    asking: bool,
     /// Real mice and keys don't count during a speed test.
     testing: bool,
     closing: bool,
+    /// See `Drawer::at_risk`.
+    #[cfg(target_os = "macos")]
+    at_risk: Rc<Cell<bool>>,
+    #[cfg(target_os = "macos")]
+    scrolling: Scrolling,
 }
 
 impl ApplicationHandler<Message> for Drawer {
@@ -86,6 +128,14 @@ impl ApplicationHandler<Message> for Drawer {
                 event_loop.exit();
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(open) = &mut self.open {
+            open.at_risk = Rc::clone(&self.at_risk);
+            if let Some(file) = self.early.take() {
+                open.on_message(Message::OpenThis(file));
+                open.after(event_loop);
+            }
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -96,7 +146,14 @@ impl ApplicationHandler<Message> for Drawer {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, message: Message) {
-        let Some(open) = &mut self.open else { return };
+        let Some(open) = &mut self.open else {
+            // It is handed over when the window is there.
+            #[cfg(target_os = "macos")]
+            if let Message::OpenThis(file) = message {
+                self.early = Some(file);
+            }
+            return;
+        };
         if let Message::Stop(result) = message {
             self.result = result.map_err(Into::into);
             event_loop.exit();
@@ -119,6 +176,14 @@ impl ApplicationHandler<Message> for Drawer {
         }
         event_loop.set_control_flow(open.appear.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
+
+    /// `run_app` never returns when a Mac ends the program itself, such as when logging out.
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if !event_loop.exiting() {
+            self.shut_down(true);
+        }
+    }
 }
 
 impl Open {
@@ -140,6 +205,12 @@ impl Open {
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(window)?);
         platform::prepare(&window);
+        // Tests are always as big.
+        #[cfg(target_os = "macos")]
+        if !testing && !options.fullscreen {
+            platform::remember_place(&window);
+        }
+        platform::appear_unseen(&window);
         let screen = Screen::new(Arc::clone(&window), &event_loop.owned_display_handle())?;
 
         let context = panel_thread::context();
@@ -166,9 +237,12 @@ impl Open {
             held: Held::default(),
             title: String::new(),
             appear: Some(Instant::now() + APPEAR),
-            asking: false,
             testing,
             closing: false,
+            #[cfg(target_os = "macos")]
+            at_risk: Rc::default(),
+            #[cfg(target_os = "macos")]
+            scrolling: Scrolling::default(),
         };
         open.on_screen();
         Ok(open)
@@ -176,7 +250,7 @@ impl Open {
 
     fn appear(&mut self) {
         if self.appear.take().is_some() {
-            self.window.set_visible(true);
+            platform::appear(&self.window);
         }
     }
 
@@ -208,15 +282,25 @@ impl Open {
             WindowEvent::Occluded(false) | WindowEvent::RedrawRequested => {
                 self.crew.shared().bell.ring(Rung::Once);
             }
+            // The screen of a Mac can get another rate while the window stays where it is.
+            #[cfg(target_os = "macos")]
+            WindowEvent::Focused(true) => self.on_screen(),
             _ if self.testing => return,
             WindowEvent::CursorMoved { position, .. } => {
                 let place = self.tablet.refine(&self.window, [position.x, position.y]);
-                self.crew.studio.mouse(Some(place), at);
-                if self.crew.studio.is_busy() {
+                if self.point_at(place, at) {
                     // The panels have nothing to do with it.
                     return;
                 }
             }
+            // A pen above the tablet is gone with it, which nothing else says on a Mac.
+            #[cfg(target_os = "macos")]
+            WindowEvent::CursorLeft { .. } => {
+                if !self.crew.studio.pointer_left(at) {
+                    return;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             WindowEvent::CursorLeft { .. } => self.crew.studio.mouse(None, at),
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
@@ -225,23 +309,72 @@ impl Open {
                     _ => return,
                 };
                 match state {
+                    // The tip of a pen was handled where the pen was. Lifted outside the window,
+                    // it comes without a place.
+                    #[cfg(target_os = "macos")]
+                    _ if button == Button::Left && self.tablet.pen_now().is_some() => {
+                        if *state == ElementState::Released {
+                            self.crew.studio.pen_lifted(at);
+                        }
+                    }
                     ElementState::Pressed => {
                         self.crew.studio.button_down(button, at);
                     }
                     ElementState::Released => self.crew.studio.button_up(button, at),
                 }
             }
+            // The panels don't hear of files. They would remember one for ever, and never rest.
+            WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled => return,
             WindowEvent::DroppedFile(path) => return self.crew.studio.dropped(path.clone()),
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 let [x, y] = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => [*x, *y].map(f64::from),
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let lines = [*x, *y].map(f64::from);
+                        if cfg!(target_os = "macos") {
+                            lines.map(crate::studio::notch)
+                        } else {
+                            lines
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    MouseScrollDelta::PixelDelta(by) if self.scrolling.is_wheel() => {
+                        let notch = POINTS_PER_NOTCH * self.window.scale_factor();
+                        [by.x, by.y].map(|v| (v / notch).clamp(-1.0, 1.0))
+                    }
+                    // Two fingers on a trackpad of a Mac. On Windows winit never says this.
+                    MouseScrollDelta::PixelDelta(by) if cfg!(target_os = "macos") => {
+                        // egui gets it first: it watches the Mac, and so it knows whether the
+                        // system goes on by itself, which winit does not say.
+                        let repaint = self.input.on_window_event(&self.window, event).repaint;
+                        let momentum = matches!(
+                            self.input.egui_input().events.last(),
+                            Some(egui::Event::MouseWheel {
+                                source: egui::MouseWheelSource::Momentum,
+                                ..
+                            })
+                        );
+                        let command = keys::command(self.modifiers);
+                        self.crew.studio.swipe([by.x, by.y], *phase, momentum, command, at);
+                        if repaint {
+                            self.tell_panels();
+                        }
+                        return;
+                    }
                     MouseScrollDelta::PixelDelta(by) => [by.x, by.y].map(|v| v / PIXELS_PER_STEP),
                 };
                 // With Shift, some systems say that the wheel turned sideways.
                 self.crew.studio.wheel(if y == 0.0 { x } else { y }, at);
             }
+            // Only a Mac says these.
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                self.crew.studio.pinch(*delta, *phase);
+            }
+            WindowEvent::RotationGesture { delta, phase, .. } => {
+                self.crew.studio.rotate(f64::from(*delta), *phase, at);
+            }
+            WindowEvent::DoubleTapGesture { .. } => self.crew.studio.double_tap(at),
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
+                self.modifiers = keys::really_held(modifiers.state());
                 self.held.shift = self.modifiers.shift_key();
                 self.held.alt = self.modifiers.alt_key();
                 self.show_picking();
@@ -252,6 +385,11 @@ impl Open {
                 self.held = Held::default();
                 self.show_picking();
                 self.crew.studio.held = self.held;
+                // A pen that touches may not say that it came up: its stroke ends now.
+                #[cfg(target_os = "macos")]
+                if self.tablet.lose_stroke() {
+                    self.crew.studio.pen_gone(at);
+                }
                 self.crew.studio.let_go(at);
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -265,6 +403,19 @@ impl Open {
         if self.input.on_window_event(&self.window, event).repaint {
             self.tell_panels();
         }
+    }
+
+    /// The mouse or the pen is there. Returns whether the panels don't have to know.
+    fn point_at(&mut self, place: [f64; 2], at: Instant) -> bool {
+        // A pen is a mouse to a Mac: the tablet knows which events are its own.
+        #[cfg(target_os = "macos")]
+        if let Some((pen, touches)) = self.tablet.pen_now() {
+            // As on Windows, the panels hear where the pen is when it goes down or up.
+            let changed = self.crew.studio.pen(place, pen, touches, at);
+            return changed.is_none() && self.crew.studio.is_busy();
+        }
+        self.crew.studio.mouse(Some(place), at);
+        self.crew.studio.is_busy()
     }
 
     fn tell_panels(&mut self) {
@@ -319,7 +470,8 @@ impl Open {
 
     /// Returns whether the key was for the drawing.
     fn on_key(&mut self, event: &KeyEvent) -> bool {
-        let key = event.key_without_modifiers();
+        // Space and `R` are held, so their letter counts the same when they are let go.
+        let key = key_of(event, false);
         let down = event.state == ElementState::Pressed;
         let (typing, covered) = {
             let show = lock(&self.crew.shared().show);
@@ -341,15 +493,15 @@ impl Open {
             PhysicalKey::Unidentified(_) => None,
         };
         let tool = lock(&self.crew.shared().settings).tool;
-        // Otherwise these keys belong to questions and fields.
+        // Otherwise these keys belong to questions and fields. A picture that was loading can
+        // arrive under a question, and the question still comes first.
         let ends = |action: &Action| matches!(action, Action::PutDown | Action::PutBack);
-        let action = keys::action(&key, code, self.modifiers)
-            .filter(|action| down && (!ends(action) || tool.has_end()));
+        let action = keys::action(&key_of(event, command), code, self.modifiers)
+            .filter(|action| down && (!ends(action) || tool.has_end() && !covered));
         if let Some(action) = action {
             use Action::{Bigger, Redo, Smaller, Undo, ZoomIn, ZoomOut};
             let repeats = matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut);
-            let for_field = typing && (!command || matches!(action, Undo | Redo));
-            if !for_field {
+            if !(typing && keys::for_field(&action, command)) {
                 if repeats || !event.repeat {
                     self.crew.studio.act(action);
                 }
@@ -360,42 +512,55 @@ impl Open {
     }
 
     fn on_message(&mut self, message: Message) {
+        #[cfg(target_os = "macos")]
+        self.before_studio(&message);
         match message {
             Message::FirstPicture => self.appear(),
+            // A window of the system that asks for a file is answered first.
+            #[cfg(target_os = "macos")]
+            Message::Quit if self.crew.studio.is_choosing() => {}
             Message::Panels { output, actions } => {
                 self.input.handle_platform_output(&self.window, *output);
                 for action in actions {
                     self.crew.studio.act(action);
                 }
             }
-            message => {
-                if matches!(
-                    message,
-                    Message::SaveTo(_)
-                        | Message::ExportTo(_)
-                        | Message::OpenFrom(_)
-                        | Message::PlaceFrom(_)
-                ) {
-                    self.asking = false;
-                }
-                self.crew.studio.hear(message);
+            message => self.crew.studio.hear(message),
+        }
+    }
+
+    /// What the window of a Mac does about news, before the studio hears them.
+    #[cfg(target_os = "macos")]
+    fn before_studio(&self, message: &Message) {
+        match message {
+            // What comes now has to be seen, even if Drawer is hidden or minimized.
+            Message::Quit | Message::OpenThis(_) => platform::bring_forward(&self.window),
+            // For the list of recent files in the menu of the Dock.
+            Message::Saved { path, result: Ok(_), .. }
+            | Message::Opened { path, result: Ok(_) }
+                if !self.testing =>
+            {
+                platform::note_recent(path);
             }
+            _ => {}
         }
     }
 
     /// After anything happened.
     fn after(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.crew.studio.open_waiting();
         while let Some(wish) = self.crew.studio.wish() {
             match wish {
                 Wish::Close => self.closing = true,
                 Wish::AskWhereToSave { name } => self.ask_where_to_save(name),
                 Wish::AskWhereToExport { name } => self.ask_where_to_export(name),
                 Wish::AskWhatToOpen => {
-                    let endings = [&[EXTENSION], &PICTURES[..]].concat();
+                    let endings = [&[EXTENSION], PICTURES].concat();
                     self.ask_for_file("Drawings and pictures", &endings, Message::OpenFrom);
                 }
                 Wish::AskWhatToPlace => {
-                    self.ask_for_file("Pictures", &PICTURES, Message::PlaceFrom);
+                    self.ask_for_file("Pictures", PICTURES, Message::PlaceFrom);
                 }
             }
         }
@@ -406,8 +571,14 @@ impl Open {
         let title = self.crew.studio.title();
         if title != self.title {
             self.window.set_title(&title);
+            // A dot in the red button.
+            #[cfg(target_os = "macos")]
+            self.window.set_document_edited(self.crew.studio.is_unsaved());
             self.title = title;
         }
+        // Once the window closes, the question is answered.
+        #[cfg(target_os = "macos")]
+        self.at_risk.set(!self.closing && self.crew.studio.at_risk());
     }
 
     fn dialog(&self, kind: &str, endings: &[&str]) -> rfd::AsyncFileDialog {
@@ -415,18 +586,12 @@ impl Open {
     }
 
     fn ask_where_to_save(&mut self, name: String) {
-        if std::mem::replace(&mut self.asking, true) {
-            return;
-        }
         let dialog = self.dialog("Drawer drawing", &[EXTENSION]);
         let answer = dialog.set_file_name(format!("{name}.{EXTENSION}")).save_file();
         self.wait_for(answer, Message::SaveTo);
     }
 
     fn ask_where_to_export(&mut self, name: String) {
-        if std::mem::replace(&mut self.asking, true) {
-            return;
-        }
         let dialog = self.dialog("PNG picture", &["png"]);
         let answer = dialog.set_file_name(format!("{name}.png")).save_file();
         self.wait_for(answer, Message::ExportTo);
@@ -438,9 +603,6 @@ impl Open {
         endings: &[&str],
         message: fn(Option<std::path::PathBuf>) -> Message,
     ) {
-        if std::mem::replace(&mut self.asking, true) {
-            return;
-        }
         let answer = self.dialog(kind, endings).pick_file();
         self.wait_for(answer, message);
     }
@@ -467,4 +629,15 @@ fn click(pos: egui::Pos2, pressed: bool) -> egui::Event {
         pressed,
         modifiers: egui::Modifiers::NONE,
     }
+}
+
+/// The key as the shortcuts see it: the letter as if nothing else was pressed, and on a Mac the one
+/// that its programs go by.
+fn key_of(event: &KeyEvent, command: bool) -> Key {
+    let key = event.key_without_modifiers();
+    #[cfg(target_os = "macos")]
+    let key = keys::of_a_mac(key, command, platform::with_command);
+    #[cfg(not(target_os = "macos"))]
+    let _ = command;
+    key
 }

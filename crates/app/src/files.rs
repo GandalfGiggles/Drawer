@@ -14,10 +14,14 @@ use crate::studio::{Alarm, Message, Tell};
 
 pub enum FileJob {
     Save {
+        /// Which drawing of this run it is, for the answer.
+        drawing: u64,
         document: Document,
         state: u64,
         desk: Desk,
         path: PathBuf,
+        /// The user just picked the place.
+        chosen: bool,
     },
     /// Beside the real file. The next save still goes to the real one.
     SaveCopy {
@@ -37,8 +41,11 @@ pub enum FileJob {
     },
     /// A picture that becomes a layer.
     Place(PathBuf),
-    /// A new drawing has no file yet.
+    /// Another drawing takes the place of this one, and it has no file yet.
     Forget,
+    /// The file that the drawing has now. Not every drawing that was read takes the place of this
+    /// one, so the files thread can't know by itself.
+    Known(Box<Saved>),
     /// Autosave. `original` is the file of the user.
     Recover {
         document: Document,
@@ -59,6 +66,9 @@ pub enum FileJob {
         desk: Desk,
     },
     DeleteOrphan,
+    /// What was restored is the drawing that is here now, so the next autosave holds it. Until
+    /// then an autosave is about another one, and it may wait long for an answer.
+    TookOver,
 }
 
 pub fn start(tell: Tell, folder: Option<PathBuf>) -> (Sender<FileJob>, JoinHandle<()>) {
@@ -87,10 +97,17 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
     // Ends when the window is gone, but not before everything is written.
     for job in jobs {
         match job {
-            FileJob::Save { document, state, desk, path } => {
-                let result = project::save(&document, &desk, &path, last.as_ref());
-                let result = result.map(|saved| last = Some(saved)).map_err(|p| p.to_string());
-                tell(Message::Saved { path, state, result });
+            FileJob::Save { drawing, document, state, desk, path, chosen } => {
+                // Whatever is at a chosen place gets replaced, and it is not looked for elsewhere.
+                let known = last.as_ref().filter(|_| !chosen);
+                let (path, result) = match project::save(&document, &desk, &path, known) {
+                    Ok(saved) => {
+                        let saved = last.insert(saved);
+                        (saved.path.clone(), Ok(saved.other.clone()))
+                    }
+                    Err(problem) => (path, Err(problem.to_string())),
+                };
+                tell(Message::Saved { drawing, path, state, result });
             }
             FileJob::SaveCopy { document, desk, beside } => {
                 let path = numbered(&beside);
@@ -105,9 +122,6 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
             }
             FileJob::Open { path, .. } if path.is_file() && !project::is_drawing(&path) => {
                 let result = project::open_picture(&path).map_err(|p| p.to_string());
-                if result.is_ok() {
-                    last = None;
-                }
                 tell(Message::Picture { path, result: result.map(Box::new), place: false });
             }
             FileJob::Place(path) => {
@@ -116,16 +130,16 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
             }
             FileJob::Open { path, desk } => {
                 let result = project::open(&path, desk).map_err(|problem| problem.to_string());
-                let result = result.map(|opened| {
-                    last = Some(opened.saved);
-                    (Box::new(opened.document), opened.desk)
-                });
+                let result = result
+                    .map(|opened| (Box::new(opened.document), opened.desk, Box::new(opened.saved)));
                 tell(Message::Opened { path, result });
             }
             FileJob::Forget => last = None,
+            FileJob::Known(saved) => last = Some(*saved),
             FileJob::Recover { document, desk, original } => {
                 let Some(recovery) = &mut recovery else { continue };
-                let result = recovery.save(&document, &desk, original.as_deref());
+                let known = last.as_ref().filter(|last| original.as_ref() == Some(&last.path));
+                let result = recovery.save(&document, &desk, original.as_deref(), known);
                 // Only now is the restored drawing safe in a file of this Drawer.
                 if result.is_ok()
                     && std::mem::take(&mut restored)
@@ -159,14 +173,15 @@ fn work(jobs: &Receiver<FileJob>, tell: &Tell, folder: Option<&Path>) {
             }
             FileJob::KeepRecovery => keep = true,
             FileJob::Restore { desk } => {
-                let Some(orphan) = &orphan else { continue };
+                let Some(orphan) = &mut orphan else { continue };
                 let opened = project::open(&orphan.drawing, desk);
                 let result = opened.map_err(|problem| problem.to_string());
                 let result = result.map(|opened| (Box::new(opened.document), opened.desk));
-                restored = result.is_ok();
-                last = None;
-                tell(Message::Restored { original: orphan.original.clone(), result });
+                let (original, outdated) = (orphan.original.clone(), orphan.outdated);
+                let known = orphan.known.take().map(Box::new);
+                tell(Message::Restored { original, outdated, known, result });
             }
+            FileJob::TookOver => restored = true,
             FileJob::DeleteOrphan => {
                 if let Some(orphan) = orphan.take() {
                     orphan.delete();

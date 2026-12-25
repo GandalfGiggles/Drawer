@@ -27,6 +27,13 @@ pub struct Maker {
     sure: Option<u64>,
 }
 
+impl Maker {
+    /// The panel is closed. The next time, deleting begins with the question again.
+    pub fn close(&mut self) {
+        self.sure = None;
+    }
+}
+
 /// Where the user draws a tip.
 struct Pad {
     id: u64,
@@ -84,7 +91,9 @@ pub fn show(
             actions.push(Action::CopyBrush);
         }
         let sure = maker.sure == Some(brush.id);
-        if ui.button(if sure { "Really delete it" } else { "Delete" }).clicked() {
+        let delete = ui.button(if sure { "Really delete it" } else { "Delete" });
+        // The second click of a double click was not meant for the question.
+        if delete.clicked() && !(sure && (delete.double_clicked() || delete.triple_clicked())) {
             maker.sure = (!sure).then_some(brush.id);
             if sure {
                 actions.push(Action::DeleteBrush(brush.id));
@@ -264,11 +273,11 @@ fn draw_tip(ui: &mut Ui, recipe: &mut Recipe, tip: Tip, pad: &mut Option<Pad>, i
         *pad = Some(Pad { id, pixels, last: None, picture, pen, erases });
     }
     let Some(pad) = pad else { return };
-    let (place, response) = ui.allocate_exact_size(vec2(WIDE, WIDE), Sense::drag());
+    let (place, response) = ui.allocate_exact_size(vec2(WIDE, WIDE), Sense::click_and_drag());
     let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     ui.painter().image(pad.picture.id(), place, whole, Color32::WHITE);
-    let hand = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on());
-    if let Some(hand) = hand {
+    // A quick tap on a trackpad can be down and up again in one frame. It makes a dot too.
+    if let Some(hand) = response.interact_pointer_pos() {
         let scale = Tip::SIDE as f32 / WIDE;
         let last = pad.last.replace(hand).unwrap_or(hand);
         let radius = pad.pen / 2.0;
@@ -278,7 +287,9 @@ fn draw_tip(ui: &mut Ui, recipe: &mut Recipe, tip: Tip, pad: &mut Option<Pad>, i
             dab(&mut pad.pixels, [at.x, at.y], radius, pad.erases);
         }
         pad.picture.set(pad_picture(&pad.pixels), TextureOptions::LINEAR);
-    } else if pad.last.take().is_some()
+    }
+    if !response.is_pointer_button_down_on()
+        && pad.last.take().is_some()
         && let Some(tip) = Tip::new(&pad.pixels)
     {
         // The hand is up: now the brush gets it.

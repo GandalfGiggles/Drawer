@@ -10,6 +10,8 @@ const MOST_ZOOM: f64 = 64.0;
 const EASE: f64 = 0.045;
 /// Free space around a drawing that fits into the window.
 const FIT: f64 = 0.95;
+/// After turning with the fingers, a drawing this near to straight becomes exactly so.
+const NEARLY_STRAIGHT: f64 = std::f64::consts::PI / 60.0;
 
 pub struct Motion {
     now: View,
@@ -93,6 +95,34 @@ impl Motion {
         let view = View { angle: self.now.angle + angle, ..self.now };
         self.now = view.holding(held, around, window);
         self.goal = self.now;
+    }
+
+    /// What two fingers on a trackpad do, at once: the drawing moves by so many pixels of the
+    /// window and gets `times` as big around a place of it. A turn that is still on its way,
+    /// such as to straight, goes on.
+    pub fn fingers(&mut self, by: [f64; 2], times: f64, around: [f64; 2], window: [f64; 2]) {
+        let (angle, last) = (self.goal.angle, self.last);
+        self.stop();
+        let held = self.now.to_canvas(around, window);
+        let zoom = (self.now.zoom * times).clamp(LEAST_ZOOM, MOST_ZOOM);
+        let to = [around[0] + by[0], around[1] + by[1]];
+        self.now = View { zoom, ..self.now }.holding(held, to, window);
+        self.goal = self.now;
+        if angle != self.now.angle {
+            (self.goal.angle, self.hold, self.last) = (angle, Some((held, to)), last);
+        }
+    }
+
+    /// When the fingers stop turning: a drawing that is nearly straight glides there, around a
+    /// place of the window.
+    pub fn straighten(&mut self, around: [f64; 2], window: [f64; 2], now: Instant) {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        // Adding 0 makes "-0" into "0", which the panels would show.
+        let straight = (self.goal.angle / quarter).round() * quarter + 0.0;
+        if self.goal.angle != straight && (self.goal.angle - straight).abs() <= NEARLY_STRAIGHT {
+            self.goal.angle = straight;
+            self.hold_at(around, window, now);
+        }
     }
 
     /// Goes on with the way to the goal.
@@ -195,6 +225,85 @@ mod tests {
             let [x, y] = view.to_window(corner, WINDOW);
             assert!((0.0..=1000.0).contains(&x) && (40.0..=770.0).contains(&y));
         }
+    }
+
+    fn close(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
+    }
+
+    #[test]
+    fn fingers_move_and_zoom_at_once() {
+        let mut motion = Motion::new();
+        let place = [700.0, 100.0];
+        let under = motion.view().to_canvas(place, WINDOW);
+        motion.fingers([30.0, -10.0], 1.0, place, WINDOW);
+        assert!(close(motion.view().to_window(under, WINDOW), [730.0, 90.0]));
+        assert_eq!((motion.view().zoom, motion.view().angle), (1.0, 0.0));
+        let under = motion.view().to_canvas(place, WINDOW);
+        motion.fingers([0.0; 2], 3.0, place, WINDOW);
+        assert!(close(motion.view().to_window(under, WINDOW), place));
+        assert_eq!(motion.view().zoom, 3.0);
+        assert!(!motion.is_moving());
+        // Never smaller or bigger than the wheel goes.
+        for (times, zoom) in [(1e9, MOST_ZOOM), (1e-9, LEAST_ZOOM)] {
+            motion.fingers([0.0; 2], times, place, WINDOW);
+            assert_eq!(motion.view().zoom, zoom);
+        }
+    }
+
+    #[test]
+    fn only_a_nearly_straight_drawing_becomes_straight() {
+        let start = Instant::now();
+        let place = [900.0, 100.0];
+        let quarter = 90.0_f64;
+        for (from, to) in [
+            (2.9, 0.0),
+            (-2.9, 0.0),
+            (3.1, 3.1),
+            (-3.1, -3.1),
+            (quarter - 2.0, quarter),
+            (-quarter - 2.9, -quarter),
+            (2.0 * quarter + 1.0, 2.0 * quarter),
+            (quarter - 5.0, quarter - 5.0),
+            (45.0, 45.0),
+        ] {
+            let mut motion = Motion::new();
+            // Not at 100%, where a straight view is moved to whole pixels.
+            motion.fingers([0.0; 2], 2.0, place, WINDOW);
+            motion.twist(f64::to_radians(from), place, WINDOW);
+            let under = motion.view().to_canvas(place, WINDOW);
+            motion.straighten(place, WINDOW, start);
+            if motion.is_moving() {
+                run(&mut motion, start);
+            }
+            let view = motion.view();
+            assert!((view.angle.to_degrees() - to).abs() < 1e-9, "{from} {}", view.angle);
+            assert!(close(view.to_canvas(place, WINDOW), under), "{from}");
+        }
+        // And "0" is not "-0", which the panels would show.
+        let mut motion = Motion::new();
+        motion.twist(-0.001, place, WINDOW);
+        motion.straighten(place, WINDOW, start);
+        run(&mut motion, start);
+        assert!(motion.view().angle.is_sign_positive());
+    }
+
+    #[test]
+    fn a_turn_to_straight_goes_on_while_the_fingers_move_on() {
+        let start = Instant::now();
+        let place = [200.0, 500.0];
+        let mut motion = Motion::new();
+        motion.twist(f64::to_radians(2.0), place, WINDOW);
+        motion.straighten(place, WINDOW, start);
+        motion.advance(start + Duration::from_millis(6), WINDOW);
+        assert!(motion.view().angle > 0.0);
+        let under = motion.view().to_canvas(place, WINDOW);
+        motion.fingers([40.0, 0.0], 1.5, place, WINDOW);
+        assert!(motion.is_moving());
+        run(&mut motion, start);
+        let view = motion.view();
+        assert_eq!((view.angle, view.zoom), (0.0, 1.5));
+        assert!(close(view.to_window(under, WINDOW), [240.0, 500.0]));
     }
 
     #[test]

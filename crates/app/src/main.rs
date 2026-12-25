@@ -11,6 +11,10 @@ mod headless;
 mod home;
 mod keys;
 mod layers;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+mod mac_letters;
 mod maker;
 mod motion;
 mod options;
