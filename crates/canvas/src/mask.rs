@@ -161,6 +161,15 @@ impl Mask {
         self.width.div_ceil(TILE)
     }
 
+    /// Puts another tile there and returns the old one.
+    pub(crate) fn exchange(&mut self, index: usize, cover: Cover) -> Cover {
+        std::mem::replace(&mut self.tiles[index], cover)
+    }
+
+    pub(crate) fn tiles(&self) -> &[Cover] {
+        &self.tiles
+    }
+
     /// The tiles have the same numbers as those of the drawing.
     pub fn tile(&self, index: usize) -> &Cover {
         &self.tiles[index]
@@ -187,9 +196,13 @@ impl Mask {
                 Cover::Nothing => continue,
                 Cover::Full => [l, t, r, b] = [0, 0, TILE, TILE],
                 Cover::Part(pixels) => {
+                    // The last tiles are partly beside the drawing.
+                    let [wide, high] = [self.width - left, self.height - top];
                     for (i, _) in pixels.iter().enumerate().filter(|(_, pixel)| **pixel != 0) {
                         let (x, y) = (i % TILE, i / TILE);
-                        (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+                        if x < wide && y < high {
+                            (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+                        }
                     }
                 }
             }
@@ -351,6 +364,16 @@ mod tests {
         assert_eq!(area(&a.within(&b)), 1000.0);
         assert_eq!(area(&a.inverted()), 300.0 * 200.0 - 2500.0);
         assert_eq!(a.inverted().inverted(), a);
+    }
+
+    #[test]
+    fn what_is_beside_the_drawing_never_counts() {
+        // The tile at the corner is half outside, and there the rest of all is something.
+        let all = square([-9.0, -9.0, 900.0, 900.0]);
+        assert!(!all.is_empty() && all.inverted().is_empty());
+        let rest = square([0.0, 0.0, 200.0, 900.0]).inverted();
+        assert_eq!(rest.bounds(), Some([200, 0, 300, 200]));
+        assert_eq!(rest.inverted().bounds(), Some([0, 0, 200, 200]));
     }
 
     #[test]

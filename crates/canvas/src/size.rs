@@ -32,7 +32,8 @@ impl Document {
     }
 
     /// The lowest layer of another drawing becomes a new layer in the middle of this one. If it
-    /// is too big, it gets just as small as it has to.
+    /// is too big, it gets just as small as it has to. Nothing is selected afterwards, so that
+    /// it can be moved as a whole.
     pub fn place(&mut self, picture: &Document, name: String) {
         let [wide, high] = [self.width(), self.height()].map(f64::from);
         let [width, height] = [picture.width(), picture.height()].map(f64::from);
@@ -48,6 +49,7 @@ impl Document {
         let active = self.active;
         self.layers[active].info.name = name;
         self.layers[active].tiles = shifted(&picture.layers[0].tiles, from, to, start);
+        self.selection = None;
     }
 
     fn size(&self) -> [usize; 2] {

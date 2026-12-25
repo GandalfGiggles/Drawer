@@ -43,6 +43,15 @@ pub fn unpack(packed: &[u8]) -> Result<Box<TilePixels>, BadTile> {
     Ok(pixels)
 }
 
+/// A tile of a selection, only for undo. It is in no file.
+pub(crate) fn pack_cover(pixels: &[u8]) -> Box<[u8]> {
+    lz4_flex::block::compress(pixels).into()
+}
+
+pub(crate) fn unpack_cover(packed: &[u8]) -> Option<Vec<u8>> {
+    lz4_flex::block::decompress(packed, TILE * TILE).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

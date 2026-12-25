@@ -3,16 +3,20 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::document::{Document, Layer, LayerInfo};
-use crate::mask::Mask;
-use crate::pack::{pack, unpack};
+use crate::mask::{Cover, Mask};
+use crate::pack::{pack, pack_cover, unpack, unpack_cover};
 use crate::tile::{TILE, Tile};
 
 /// Memory for undo. Older steps are packed, so this is enough for thousands of lines.
 const MOST_BYTES: usize = 400 << 20;
 const PLAIN_BYTES: usize = TILE * TILE * 4;
-/// So many of the newest steps are never packed.
+/// So many of the newest steps are not packed, as long as there is enough memory.
 const STAY_PLAIN: usize = 3;
+/// How many tiles are packed together if there is too much, or unpacked together.
+const TOGETHER: usize = 256;
 
 /// What is known about the layers, and which one is active.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,24 +154,82 @@ impl Kept {
         }
     }
 
-    fn tile(self) -> Option<Arc<Tile>> {
-        match self {
-            Self::Nothing => None,
-            Self::Plain(tile) => Some(tile),
-            Self::Packed { stamp, bytes } => {
-                let pixels = unpack(&bytes).expect("undo was packed by Drawer itself");
-                Some(Tile::with_stamp(&pixels, stamp))
-            }
+    /// Returns how many bytes it needed before and needs now.
+    fn pack(&mut self) -> [usize; 2] {
+        let before = self.bytes();
+        if let Self::Plain(tile) = self {
+            *self = Self::Packed { stamp: tile.stamp(), bytes: pack(tile.pixels()).into() };
         }
+        [before, self.bytes()]
+    }
+
+    fn unpack(&mut self) {
+        if let Self::Packed { stamp, bytes } = self {
+            let pixels = unpack(bytes).expect("undo was packed by Drawer itself");
+            *self = Self::Plain(Tile::with_stamp(&pixels, *stamp));
+        }
+    }
+
+    fn tile(mut self) -> Option<Arc<Tile>> {
+        self.unpack();
+        match self {
+            Self::Plain(tile) => Some(tile),
+            _ => None,
+        }
+    }
+}
+
+/// A selection. One of something with many colors is nearly as big as a layer.
+struct KeptMask {
+    mask: Option<Arc<Mask>>,
+    /// The tiles that are packed. Meanwhile the mask has nothing there.
+    packed: Vec<(usize, Box<[u8]>)>,
+}
+
+impl KeptMask {
+    fn new(mask: Option<Arc<Mask>>) -> Self {
+        Self { mask, packed: Vec::new() }
+    }
+
+    fn tiles(&self) -> &[Cover] {
+        self.mask.as_ref().map_or(&[], |mask| mask.tiles())
+    }
+
+    fn bytes(&self) -> usize {
+        let plain = self.tiles().iter().map(|cover| match cover {
+            Cover::Part(pixels) => pixels.len(),
+            Cover::Nothing | Cover::Full => 0,
+        });
+        plain.sum::<usize>() + self.packed.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+    }
+
+    /// Returns how many bytes that tile needed before and needs now.
+    fn pack(&mut self, index: usize) -> [usize; 2] {
+        let Some(mask) = &mut self.mask else { return [0; 2] };
+        let Cover::Part(pixels) = mask.tile(index) else { return [0; 2] };
+        let (before, packed) = (pixels.len(), pack_cover(pixels));
+        let bytes = [before, packed.len()];
+        Arc::make_mut(mask).exchange(index, Cover::Nothing);
+        self.packed.push((index, packed));
+        bytes
+    }
+
+    fn mask(mut self) -> Option<Arc<Mask>> {
+        for (index, bytes) in self.packed {
+            let pixels = unpack_cover(&bytes).expect("undo was packed by Drawer itself");
+            let mask = Arc::make_mut(self.mask.as_mut().expect("it had this tile"));
+            mask.exchange(index, Cover::Part(pixels.into()));
+        }
+        self.mask
     }
 }
 
 struct Step {
     tiles: Vec<(u32, usize, Kept)>,
     list: Option<List>,
-    selection: Option<Option<Arc<Mask>>>,
+    selection: Option<KeptMask>,
     size: Option<[u32; 2]>,
-    /// How many of the tiles, from the front, are packed.
+    /// How many of the tiles, from the front, are packed. Those of the selection come last.
     packed: usize,
     /// The state of the drawing that taking or repeating this step leads to.
     state: u64,
@@ -175,7 +237,34 @@ struct Step {
 
 impl Step {
     fn bytes(&self) -> usize {
-        self.tiles.iter().map(|(.., kept)| kept.bytes()).sum()
+        let tiles: usize = self.tiles.iter().map(|(.., kept)| kept.bytes()).sum();
+        tiles + self.selection.as_ref().map_or(0, KeptMask::bytes)
+    }
+
+    fn is_packed(&self) -> bool {
+        self.packed >= self.tiles.len() + self.selection.as_ref().map_or(0, |s| s.tiles().len())
+    }
+
+    /// Packs the next tiles, at most so many. Returns how many bytes they needed before and need
+    /// now.
+    fn pack(&mut self, most: usize) -> [usize; 2] {
+        let first = self.packed;
+        if first >= self.tiles.len() {
+            self.packed += 1;
+            let index = first - self.tiles.len();
+            return self.selection.as_mut().map_or([0; 2], |selection| selection.pack(index));
+        }
+        let tiles = &mut self.tiles[first..];
+        let count = tiles.len().min(most);
+        self.packed += count;
+        match &mut tiles[..count] {
+            // Not worth asking other threads.
+            [(.., kept)] => kept.pack(),
+            tiles => {
+                let sums = tiles.par_iter_mut().map(|(.., kept)| kept.pack());
+                sums.reduce(|| [0; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+            }
+        }
     }
 }
 
@@ -221,15 +310,22 @@ impl History {
         }
         let Change { tiles, list, selection, size } = change;
         let tiles = tiles.into_iter().map(|(id, i, tile)| (id, i, Kept::new(tile))).collect();
+        let selection = selection.map(KeptMask::new);
         let step = Step { tiles, list, selection, size, packed: 0, state: self.state };
         self.bytes += step.bytes();
         self.done.push_back(step);
         self.state = self.next_state;
         self.next_state += 1;
+        self.squeeze();
         // The newest step always stays, even if it is huge.
         while self.bytes > self.most_bytes && self.done.len() > 1 {
             self.bytes -= self.done.pop_front().map_or(0, |step| step.bytes());
         }
+    }
+
+    /// Whatever can be packed is packed before anything has to be forgotten.
+    fn squeeze(&mut self) {
+        while self.bytes > self.most_bytes && self.pack_next(TOGETHER) {}
     }
 
     /// The last step goes on, such as a slider that is still moving. It stays one step, but the
@@ -239,11 +335,13 @@ impl History {
         self.next_state += 1;
     }
 
-    /// Takes the last step back. Returns whether there was one.
+    /// Takes the last step back. Returns whether there was one. Nothing is forgotten here: what is
+    /// taken back could be the newest state of the drawing.
     pub fn undo(&mut self, document: &mut Document) -> bool {
         let Some(mut step) = self.done.pop_back() else { return false };
         self.swap(&mut step, document);
         self.undone.push(step);
+        self.squeeze();
         true
     }
 
@@ -252,6 +350,7 @@ impl History {
         let Some(mut step) = self.undone.pop() else { return false };
         self.swap(&mut step, document);
         self.done.push_back(step);
+        self.squeeze();
         true
     }
 
@@ -279,6 +378,9 @@ impl History {
                 document.layers.push(Layer { info: info.clone(), tiles });
             }
         }
+        if step.packed > TOGETHER {
+            step.tiles.par_iter_mut().for_each(|(.., kept)| kept.unpack());
+        }
         for (layer, index, kept) in &mut step.tiles {
             let layer = document.layer_mut(*layer).expect("a step knows its layers");
             let tile = std::mem::replace(kept, Kept::Nothing).tile();
@@ -297,29 +399,36 @@ impl History {
             document.active = document.place_of(list.active).unwrap_or(0);
         }
         if let Some(selection) = &mut step.selection {
-            std::mem::swap(selection, &mut document.selection);
+            let now = KeptMask::new(document.selection.take());
+            document.selection = std::mem::replace(selection, now).mask();
         }
         step.packed = 0;
         std::mem::swap(&mut self.state, &mut step.state);
         self.bytes += step.bytes();
     }
 
-    /// Packs one more tile, for when there is nothing else to do. The newest steps stay as they
-    /// are, so undo is instant. Returns whether there was something to pack.
+    /// Packs one more tile, for when there is nothing else to do. The next steps to take back or
+    /// to repeat stay as they are, so that is instant, unless there is too much already. Returns
+    /// whether there was something to pack.
     pub fn pack_some(&mut self) -> bool {
-        // Packed steps come first, then the others.
-        let not_packed = |step: &&mut Step| step.packed < step.tiles.len();
-        let steps = self.done.iter_mut().rev().skip(STAY_PLAIN);
-        let Some(step) = steps.take_while(not_packed).last() else { return false };
-        let kept = &mut step.tiles[step.packed].2;
-        step.packed += 1;
-        if let Kept::Plain(tile) = kept {
-            let packed = Kept::Packed { stamp: tile.stamp(), bytes: pack(tile.pixels()).into() };
-            self.bytes = self.bytes + packed.bytes() - kept.bytes();
-            *kept = packed;
-        }
+        self.pack_next(1)
+    }
+
+    fn pack_next(&mut self, most: usize) -> bool {
+        let stay = if self.bytes > self.most_bytes { 0 } else { STAY_PLAIN };
+        // In both, packed steps come first, then the others.
+        let step = oldest_plain(self.done.iter_mut().rev().skip(stay))
+            .or_else(|| oldest_plain(self.undone.iter_mut().rev().skip(stay)));
+        let Some(step) = step else { return false };
+        let [before, now] = step.pack(most);
+        self.bytes = self.bytes + now - before;
         true
     }
+}
+
+/// From the newest step on.
+fn oldest_plain<'a>(steps: impl Iterator<Item = &'a mut Step>) -> Option<&'a mut Step> {
+    steps.take_while(|step| !step.is_packed()).last()
 }
 
 #[cfg(test)]
@@ -393,19 +502,100 @@ mod tests {
         assert_eq!(document.layers[0].tiles.get(0).unwrap().stamp(), stamp);
     }
 
+    fn real_bytes(history: &History) -> usize {
+        history.done.iter().chain(&history.undone).map(Step::bytes).sum()
+    }
+
+    /// Numbers that can't be packed.
+    fn noise(seed: u32) -> impl FnMut() -> u32 {
+        let mut number = seed.wrapping_mul(2) + 1;
+        move || {
+            number ^= number << 13;
+            number ^= number >> 17;
+            number ^= number << 5;
+            number
+        }
+    }
+
     #[test]
     fn memory_has_a_limit() {
         let mut document = Document::new(256, 256).unwrap();
         let mut history = History::with_memory(10 * PLAIN_BYTES);
         for i in 0..50 {
-            paint(&mut document, &mut history, i % 4, i as u8);
-            let real: usize = history.done.iter().map(Step::bytes).sum();
-            assert_eq!(history.bytes, real);
+            let mut number = noise(i);
+            let layer = &mut document.layers[0];
+            let id = layer.info.id;
+            let pixels = std::array::from_fn(|_| number());
+            let before = layer.tiles.set(i as usize % 4, Some(Tile::from_pixels(&pixels)));
+            history.push(Change::on_layer(id, vec![(i as usize % 4, before)]));
+            assert_eq!(history.bytes, real_bytes(&history));
+            assert!(history.bytes <= 10 * PLAIN_BYTES);
         }
-        assert_eq!(history.done.len(), 10);
-        while history.pack_some() {}
-        assert!(history.bytes < 4 * PLAIN_BYTES, "{}", history.bytes);
+        assert!((9..=10).contains(&history.done.len()), "{}", history.done.len());
     }
+
+    #[test]
+    fn what_can_be_packed_is_not_forgotten() {
+        let mut document = Document::new(256, 256).unwrap();
+        let mut history = History::with_memory(10 * PLAIN_BYTES);
+        for i in 0..100 {
+            paint(&mut document, &mut history, i % 4, i as u8);
+        }
+        let newest = look(&document);
+        assert_eq!(history.done.len(), 100);
+        // The limit also holds on the way back and forth, with and without pauses.
+        for pauses in [false, true] {
+            for step in [History::undo, History::redo] {
+                while step(&mut history, &mut document) {
+                    while pauses && history.pack_some() {}
+                    assert_eq!(history.bytes, real_bytes(&history));
+                    assert!(history.bytes <= 10 * PLAIN_BYTES, "{}", history.bytes);
+                }
+                assert_eq!(history.done.len() + history.undone.len(), 100);
+            }
+            assert_eq!(look(&document), newest);
+        }
+    }
+
+    #[test]
+    fn selections_count_too_and_come_back_exactly() {
+        let mut document = Document::new(700, 300).unwrap();
+        let mut history = History::default();
+        let mut looks = vec![None];
+        for i in 0..8 {
+            let before = document.clone();
+            // A few tiles are full, some are empty, and some have an edge everywhere.
+            let mask = Mask::from_pixels(700, 300, |x, y| match x / TILE {
+                0 => true,
+                1 | 2 => (x * x + y * 7) % (i + 5) < 2,
+                _ => false,
+            });
+            document.selection = Some(mask.clone().into());
+            looks.push(Some(mask));
+            history.push(Change::between(&before, &document).unwrap());
+        }
+        // The last one is in the drawing, and the first step has none. The full tile at the bottom
+        // ends in the middle, so seven have an edge.
+        let plain = 7 * 7 * TILE * TILE;
+        assert_eq!((history.bytes, real_bytes(&history)), (plain, plain));
+        while history.pack_some() {}
+        assert_eq!(history.bytes, real_bytes(&history));
+        assert!(history.bytes < plain * 3 / 4, "{} of {plain}", history.bytes);
+        for _ in 0..2 {
+            for old in looks.iter().rev().skip(1) {
+                assert!(history.undo(&mut document));
+                assert_eq!(document.selection.as_deref(), old.as_ref());
+                while history.pack_some() {}
+            }
+            for new in &looks[1..] {
+                assert!(history.redo(&mut document));
+                assert_eq!(document.selection.as_deref(), new.as_ref());
+                while history.pack_some() {}
+            }
+            assert_eq!(history.bytes, real_bytes(&history));
+        }
+    }
+
     /// Everything about a drawing, to compare.
     type Whole = ([u32; 2], List, Vec<Vec<Option<u64>>>, Option<Mask>);
 

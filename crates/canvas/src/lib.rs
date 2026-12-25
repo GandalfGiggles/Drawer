@@ -22,6 +22,6 @@ pub use history::{Change, History, look_changes};
 pub use lift::{Piece, Placement};
 pub use mask::{Cover, Join, Mask};
 pub use pack::{BadTile, pack, unpack};
-pub use picture::{LEVELS, Patch, level_place, preview};
+pub use picture::{LEVELS, Patch, preview};
 pub use tile::{TILE, Tile, TilePixels, Tiles, pixel, pixel_parts};
 pub use view::View;

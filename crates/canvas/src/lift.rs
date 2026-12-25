@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::document::Document;
+use crate::flat::Blend;
 use crate::mask::{Cover, Mask};
 use crate::tile::{TILE, Tile, TilePixels, Tiles, pixel_parts};
 
@@ -97,10 +98,15 @@ impl Piece {
 
     /// The same for something that stays where it is and only gets other colors.
     pub fn lift_in_place(document: &Document) -> Option<Self> {
-        Self::take(document, cover_up)
+        let layer = &document.active_layer().info;
+        let hides = layer.opacity == 1.0 && layer.blend == Blend::Normal;
+        Self::take(document, |tile, cover| cover_up(tile, cover, layer.opacity, hides))
     }
 
-    fn take(document: &Document, split: Split) -> Option<Self> {
+    fn take(
+        document: &Document,
+        split: impl Fn(&Tile, &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>) + Sync,
+    ) -> Option<Self> {
         let from = &document.active_layer().tiles;
         let filled: Vec<_> = from.filled().collect();
         let parts: Vec<_> = filled
@@ -227,18 +233,30 @@ fn around(places: &[[f64; 2]; 4]) -> [Range<f64>; 2] {
     })
 }
 
-type Split = fn(&Tile, &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>);
-
-/// Leaves everything that it can below what is lifted. Otherwise the paper would shine through
-/// along the edge of the selection, where a small picture mixes both sides.
-fn cover_up(tile: &Tile, cover: &[u8]) -> (Arc<Tile>, Option<Arc<Tile>>) {
+/// Leaves so much below what is lifted that both together look as before, on a layer of this
+/// opacity. `hides`: nothing is seen through an opaque pixel, so all of it stays below. Otherwise
+/// the paper would shine through along the edge of the selection, where a small picture mixes
+/// both sides.
+fn cover_up(
+    tile: &Tile,
+    cover: &[u8],
+    opacity: f32,
+    hides: bool,
+) -> (Arc<Tile>, Option<Arc<Tile>>) {
     let (lifted, _) = split(tile, cover);
     let mut rest = Tile::from_pixels(tile.pixels());
-    for (pixel, &cover) in Tile::change(&mut rest).iter_mut().zip(cover) {
-        // Something see-through would be seen twice.
-        if cover == 255 && *pixel >> 24 != 255 {
-            *pixel = 0;
+    let up = lifted.pixels().iter().map(|pixel| pixel >> 24);
+    for (pixel, up) in Tile::change(&mut rest).iter_mut().zip(up) {
+        let alpha = *pixel >> 24;
+        if hides && alpha == 255 {
+            continue;
         }
+        *pixel = if up == alpha {
+            0
+        } else {
+            let left = (alpha - up) as f32 / (1.0 - opacity * up as f32 / 255.0);
+            (left.round() as u32) << 24 | *pixel & 0x00ff_ffff
+        };
     }
     let rest = (!rest.is_empty()).then_some(rest);
     (lifted, rest)
@@ -402,6 +420,30 @@ mod tests {
         // Half see-through paint is only once there.
         assert_eq!([alpha(rest, 50, 0), alpha(lifted, 50, 0)], [0, 128]);
         assert_eq!([alpha(rest, 61, 0), alpha(lifted, 61, 0)], [128, 0]);
+    }
+
+    #[test]
+    fn what_changes_colors_is_seen_only_once() {
+        // Every strength of paint under every strength of selection.
+        for opacity in [1.0, 0.5, 0.1] {
+            for part in 0..65536 / (TILE * TILE) {
+                let number = |i: usize| part * TILE * TILE + i;
+                let mut paint = Tile::empty();
+                for (i, pixel) in Tile::change(&mut paint).iter_mut().enumerate() {
+                    *pixel = (number(i) as u32 / 256) << 24 | 0x0020_3040;
+                }
+                let cover: Vec<u8> = (0..TILE * TILE).map(|i| number(i) as u8).collect();
+                let (lifted, rest) = cover_up(&paint, &cover, opacity, opacity == 1.0);
+                let rest = rest.unwrap_or_else(Tile::empty);
+                for i in 0..TILE * TILE {
+                    let [whole, up, below] = [&paint, &lifted, &rest]
+                        .map(|tile| opacity * (tile.pixels()[i] >> 24) as f32);
+                    let seen = up + below * (1.0 - up / 255.0);
+                    let cover = cover[i];
+                    assert!((seen - whole).abs() <= 1.0, "{whole} under {cover}: {seen}");
+                }
+            }
+        }
     }
 
     use super::*;

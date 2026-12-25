@@ -10,22 +10,15 @@ use crate::tile::{TILE, TilePixels};
 /// 128 pixels, 64, 32 and so on down to 1.
 pub const LEVELS: usize = 8;
 
-/// Graphics chips want rows that start every 256 bytes.
-const LEAST_ROW: usize = 64;
-
-/// Where a size starts in a patch, and how far apart its rows are. Both in pixels.
-pub const fn level_place(level: usize) -> (usize, usize) {
+/// Where a size starts in a patch, in pixels.
+const fn start(level: usize) -> usize {
     let mut start = 0;
     let mut above = 0;
     while above < level {
-        start += row(above) * (TILE >> above);
+        start += (TILE >> above) * (TILE >> above);
         above += 1;
     }
-    (start, row(level))
-}
-
-const fn row(level: usize) -> usize {
-    if TILE >> level > LEAST_ROW { TILE >> level } else { LEAST_ROW }
+    start
 }
 
 /// A tile in all sizes, with the colours multiplied with alpha. Only so do they mix correctly
@@ -33,8 +26,8 @@ const fn row(level: usize) -> usize {
 pub struct Patch(Box<[u32]>);
 
 impl Patch {
-    /// In pixels, including the unused ends of the rows.
-    pub const LENGTH: usize = level_place(LEVELS).0;
+    /// In pixels.
+    const LENGTH: usize = start(LEVELS);
 
     pub fn empty() -> Self {
         Self(vec![0; Self::LENGTH].into())
@@ -73,13 +66,11 @@ impl Patch {
 
     fn make_smaller_ones(&mut self) {
         for level in 1..LEVELS {
-            let (above, above_row) = level_place(level - 1);
-            let (start, row) = level_place(level);
-            let (from, to) = self.0.split_at_mut(start);
-            for y in 0..TILE >> level {
-                let from = &from[above + 2 * y * above_row..];
-                let to = &mut to[y * row..][..TILE >> level];
-                halve(to, &from[..2 * to.len()], &from[above_row..][..2 * to.len()]);
+            let (above, side) = (start(level - 1), TILE >> level);
+            let (from, to) = self.0.split_at_mut(start(level));
+            for y in 0..side {
+                let (top, low) = from[above + 4 * y * side..][..4 * side].split_at(2 * side);
+                halve(&mut to[y * side..][..side], top, low);
             }
         }
     }
@@ -93,9 +84,10 @@ impl Patch {
         bytemuck::cast_slice(&self.0)
     }
 
-    fn row(&self, level: usize, y: usize) -> &[u32] {
-        let (start, row) = level_place(level);
-        &self.0[start + y * row..][..TILE >> level]
+    /// A row of one of the sizes.
+    pub fn row(&self, level: usize, y: usize) -> &[u32] {
+        let side = TILE >> level;
+        &self.0[start(level) + y * side..][..side]
     }
 }
 
@@ -167,18 +159,6 @@ pub fn preview(document: &Document, longest_side: u32) -> (u32, u32, Vec<u8>) {
 mod tests {
     use super::*;
     use crate::tile::{Tile, pixel, pixel_parts};
-
-    #[test]
-    fn every_size_fits_the_graphics_chip() {
-        let mut end = 0;
-        for level in 0..LEVELS {
-            let (start, row) = level_place(level);
-            assert_eq!(start, end);
-            assert_eq!((start * 4 % 512, row * 4 % 256), (0, 0), "size {level}");
-            end = start + row * (TILE >> level);
-        }
-        assert_eq!(end, Patch::LENGTH);
-    }
 
     #[test]
     fn colors_are_multiplied_exactly() {
