@@ -1,6 +1,7 @@
 //! Opening. A file can come from anywhere and be damaged, so everything in it is checked.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
 
 use brush::{Brush, Kind};
@@ -9,6 +10,7 @@ use rayon::prelude::*;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+use crate::moved::Mark;
 use crate::save::workers;
 use crate::{APPLICATION, Desk, FORMAT, OpenError, Saved};
 
@@ -32,10 +34,15 @@ pub fn open(path: &Path, desk: Desk) -> Result<Opened, OpenError> {
     if !path.is_file() {
         return Err(OpenError::NotFound);
     }
+    // SQLite would not say why it can't be read.
+    File::open(path)?;
     // With writing allowed, because a save that was cut off is taken back now.
     let file = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .or_else(|_| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     file.pragma_update(None, "trusted_schema", false)?;
+    // All in one look, so that a second Drawer can't save in between. The tiles of one version
+    // with the numbers of another would be taken for what is in the file.
+    let file = file.unchecked_transaction()?;
     let number = |name| file.pragma_query_value(None, name, |row| row.get::<_, i32>(0));
     if number("application_id")? != APPLICATION {
         return Err(OpenError::NotADrawing);
@@ -61,7 +68,9 @@ pub fn open(path: &Path, desk: Desk) -> Result<Opened, OpenError> {
     let saves = info(&file, "saves")?.unwrap_or_default();
     let desk = read_desk(&file, desk)?;
     let size = [document.width(), document.height()];
-    Ok(Opened { document, desk, saved: Saved { path: path.to_owned(), id, saves, size, stamps } })
+    let (path, mark) = (path.to_owned(), Mark::of(path));
+    let saved = Saved { path, mark, other: None, id, saves, size, stamps };
+    Ok(Opened { document, desk, saved })
 }
 
 fn info<T: FromSql>(file: &Connection, name: &str) -> Result<Option<T>, OpenError> {

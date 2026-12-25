@@ -1,20 +1,27 @@
 //! Opens pictures of other programs, such as photos.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use canvas::{Document, MAX_SIDE, TILE, Tile, pixel};
 use image::error::ImageError;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use moxcms::{ColorProfile, Layout, TransformOptions};
 
 use crate::{EXTENSION, OpenError};
 
 /// What the names of pictures end with.
-pub const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+#[cfg(not(target_os = "macos"))]
+pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+/// A Mac reads the others itself.
+#[cfg(target_os = "macos")]
+pub const PICTURES: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "heic", "heif", "avif", "tif", "tiff", "gif", "jxl",
+    "jp2", "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2", "pef", "srw",
+];
 /// Memory for reading one. Enough for 200 million pixels.
-const MOST_BYTES: u64 = 1 << 30;
+pub(crate) const MOST_BYTES: u64 = 1 << 30;
 
 /// Whether this is a file of Drawer and not a picture. The name can be wrong, the begin of the
 /// file is not.
@@ -31,9 +38,28 @@ pub fn open_picture(path: &Path) -> Result<Document, OpenError> {
     if !path.is_file() {
         return Err(OpenError::NotFound);
     }
-    let broken = |problem: std::io::Error| OpenError::Damaged(problem.to_string());
-    let file = BufReader::new(File::open(path).map_err(broken)?);
+    let file = File::open(path)?;
+    let picture = match read(BufReader::new(file)) {
+        // Such as a photo of an iPhone.
+        #[cfg(target_os = "macos")]
+        Err(OpenError::UnknownPicture) => crate::mac_picture::read(path)?,
+        picture => picture?,
+    };
+    into_document(&picture)
+}
+
+fn broken(problem: std::io::Error) -> OpenError {
+    OpenError::Damaged(problem.to_string())
+}
+
+fn read(file: impl BufRead + Seek) -> Result<RgbaImage, OpenError> {
+    use ImageFormat::{Bmp, Jpeg, Png, WebP};
     let mut reader = ImageReader::new(file).with_guessed_format().map_err(broken)?;
+    // Other libraries can switch on more kinds. On a Mac the one for the clipboard does it with
+    // TIFF, which the system reads much better, and the raw files of many cameras begin like one.
+    if !matches!(reader.format(), Some(Bmp | Jpeg | Png | WebP)) {
+        return Err(OpenError::UnknownPicture);
+    }
     let mut limits = Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(MAX_SIDE), Some(MAX_SIDE));
     limits.max_alloc = Some(MOST_BYTES);
@@ -42,6 +68,11 @@ pub fn open_picture(path: &Path) -> Result<Document, OpenError> {
     // Without these it is still a picture.
     let turned = decoder.orientation().ok();
     let profile = decoder.icc_profile().ok().flatten();
+    // The library only guesses how inks look on top of each other. A Mac knows.
+    #[cfg(target_os = "macos")]
+    if profile.as_deref().is_some_and(is_about_inks) {
+        return Err(OpenError::UnknownPicture);
+    }
     let mut picture = DynamicImage::from_decoder(decoder)?;
     if let Some(turned) = turned {
         picture.apply_orientation(turned);
@@ -50,27 +81,37 @@ pub fn open_picture(path: &Path) -> Result<Document, OpenError> {
     if let Some(profile) = profile {
         to_usual_colors(&mut picture, &profile);
     }
-    into_document(&picture)
+    Ok(picture)
 }
 
 /// Phones and some cameras use colors that are stronger than usual. If their profile makes no
-/// sense, the colors stay as they are.
-fn to_usual_colors(picture: &mut RgbaImage, profile: &[u8]) {
-    let Ok(profile) = ColorProfile::new_from_slice(profile) else { return };
+/// sense, the colors stay as they are. Returns whether it does.
+pub(crate) fn to_usual_colors(picture: &mut RgbaImage, profile: &[u8]) -> bool {
+    if is_about_inks(profile) {
+        // But these are red, green and blue by now.
+        return false;
+    }
+    let Ok(profile) = ColorProfile::new_from_slice(profile) else { return false };
     let usual = ColorProfile::new_srgb();
     let options = TransformOptions::default();
     let Ok(change) = profile.create_transform_8bit(Layout::Rgba, &usual, Layout::Rgba, options)
     else {
-        return;
+        return false;
     };
     let across = picture.width() as usize * 4;
     let mut row = vec![0; across];
     for pixels in picture.chunks_exact_mut(across) {
         if change.transform(pixels, &mut row).is_err() {
-            return;
+            return false;
         }
         pixels.copy_from_slice(&row);
     }
+    true
+}
+
+/// Whether this is the profile of a picture for a printer.
+fn is_about_inks(profile: &[u8]) -> bool {
+    profile.get(16..20) == Some(b"CMYK")
 }
 
 fn into_document(picture: &RgbaImage) -> Result<Document, OpenError> {

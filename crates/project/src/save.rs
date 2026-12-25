@@ -10,6 +10,7 @@ use canvas::{Document, LayerInfo, pack, preview};
 use rayon::prelude::*;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
+use crate::moved::Mark;
 use crate::{APPLICATION, Desk, FORMAT, SaveError};
 
 /// The longest side of the small picture in the file.
@@ -41,7 +42,10 @@ const TABLES: &str = "
 /// What is in a file, so that the next save can leave out what is still the same.
 pub struct Saved {
     pub path: PathBuf,
-    /// Made up for each file, and how often it was saved. If they are different in the file,
+    /// Somebody else had changed the file since the last time. Here is what they left.
+    pub other: Option<PathBuf>,
+    pub(crate) mark: Mark,
+    /// Made up for each file, and anew for each save of it. If they are different in the file,
     /// then somebody else has changed or replaced it.
     pub(crate) id: i64,
     pub(crate) saves: i64,
@@ -50,8 +54,53 @@ pub struct Saved {
     pub(crate) stamps: HashMap<(u32, usize), u64>,
 }
 
-/// Writes a drawing to a file. `last` is what the last save or opening gave back. Until this is
-/// finished the old file stays as it was, whatever happens.
+impl Saved {
+    /// So that a later run of Drawer can tell whether the file is still the same.
+    pub fn note(&self) -> String {
+        format!("{} {}", self.id, self.saves)
+    }
+
+    /// From what `note` gave. The next save writes everything, but as always it keeps what
+    /// somebody else has put there.
+    pub fn from_note(path: &Path, note: &str) -> Option<Self> {
+        let (id, saves) = note.split_once(' ')?;
+        let (id, saves) = (id.parse().ok()?, saves.parse().ok()?);
+        let (path, mark) = (path.to_owned(), Mark::of(path));
+        Some(Self { path, other: None, mark, id, saves, size: [0; 2], stamps: HashMap::new() })
+    }
+
+    /// Whether the file at this place is still as it was then. `None` if that can't be found out.
+    pub fn is_at(&self, path: &Path) -> Option<bool> {
+        use ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked};
+        use ErrorCode::{PermissionDenied, ReadOnly, SystemIoFailure};
+        // With writing allowed, because a save that was cut off is taken back now.
+        let file = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .or_else(|_| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY));
+        match file.and_then(|file| numbers(&file)) {
+            Ok(there) => Some(there == [self.id, self.saves]),
+            Err(problem) => match problem.sqlite_error_code() {
+                Some(
+                    CannotOpen | DatabaseBusy | DatabaseLocked | PermissionDenied | ReadOnly
+                    | SystemIoFailure,
+                ) => None,
+                // It is no drawing.
+                _ => Some(false),
+            },
+        }
+    }
+}
+
+/// The made-up numbers in a file: its own, and the one of its last save.
+fn numbers(file: &Connection) -> Result<[i64; 2], rusqlite::Error> {
+    let number = |name: &str| {
+        file.query_row("SELECT value FROM info WHERE name = ?1", [name], |row| row.get(0))
+    };
+    Ok([number("id")?, number("saves")?])
+}
+
+/// Writes a drawing to a file. `last` is what the last save or opening gave back, or nothing if
+/// the user just chose this place. Until this is finished the old file stays as it was, whatever
+/// happens. If the file was moved since then, it is saved where it is now.
 pub fn save(
     document: &Document,
     desk: &Desk,
@@ -59,21 +108,36 @@ pub fn save(
     last: Option<&Saved>,
 ) -> Result<Saved, SaveError> {
     let last = last.filter(|last| last.path == path);
-    match last.map(|last| update(document, desk, last)).transpose() {
-        Ok(Some(Some(saved))) => Ok(saved),
-        Ok(_) => write_new(document, desk, path),
-        // Somebody put something else there.
+    let moved = last.filter(|_| !path.exists()).and_then(moved_to);
+    let path = moved.as_deref().unwrap_or(path);
+    match last.map_or(Ok(None), |last| update(document, desk, path, last)) {
+        Ok(Some(saved)) => Ok(saved),
+        Ok(None) => write_new(document, desk, path, last),
         Err(SaveError::Database(problem))
             if problem.sqlite_error_code() == Some(ErrorCode::NotADatabase) =>
         {
-            write_new(document, desk, path)
+            write_new(document, desk, path, last)
         }
         Err(problem) => Err(problem),
     }
 }
 
-/// Beside the real one, so the old file is there until the new one is complete.
-fn write_new(document: &Document, desk: &Desk, path: &Path) -> Result<Saved, SaveError> {
+/// Where the file of the last save is now, if it is still that file.
+fn moved_to(last: &Saved) -> Option<PathBuf> {
+    let path = last.mark.path()?;
+    let file = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let id = file.query_row("SELECT value FROM info WHERE name = 'id'", [], |row| row.get(0));
+    (id == Ok(last.id)).then_some(path)
+}
+
+/// Beside the real one, so the old file is there until the new one is complete. If it is not the
+/// one from the last time any more, it gets another name.
+fn write_new(
+    document: &Document,
+    desk: &Desk,
+    path: &Path,
+    last: Option<&Saved>,
+) -> Result<Saved, SaveError> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -84,14 +148,71 @@ fn write_new(document: &Document, desk: &Desk, path: &Path) -> Result<Saved, Sav
         }
         _ => {}
     }
-    let result = write_part(document, desk, &part, path).and_then(|saved| {
-        std::fs::rename(&part, path)?;
+    let result = write_part(document, desk, &part, path).and_then(|mut saved| {
+        settle(path)?;
+        // Only now, because writing takes a while. Whoever chose this place knows what is there.
+        if last.is_some_and(|last| last.is_at(path) != Some(true)) && path.is_file() {
+            let other = beside(path);
+            std::fs::rename(path, &other)?;
+            saved.other = Some(other);
+        }
+        if let Err(problem) = std::fs::rename(&part, path) {
+            if let Some(other) = saved.other {
+                let _ = std::fs::rename(other, path);
+            }
+            return Err(problem.into());
+        }
+        saved.mark = Mark::of(path);
         Ok(saved)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// `cat.drawer` becomes `cat (other version).drawer`, or gets a number if that is there already.
+fn beside(path: &Path) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    // No disk takes more than 255 bytes, with all that is added.
+    while name.len() > 220 {
+        name.pop();
+    }
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
+    let numbers = std::iter::once(String::new()).chain((2u32..).map(|number| format!(" {number}")));
+    numbers
+        .map(|number| path.with_file_name(format!("{name} (other version{number}).{ending}")))
+        .find(|path| !path.exists())
+        .expect("some number is free")
+}
+
+/// A save that was cut off leaves a journal beside the file, with what was there before. Whoever
+/// opens the file puts that back, and a new file in the same place would get it too and be
+/// destroyed. So the old file is settled before it is replaced.
+fn settle(path: &Path) -> Result<(), SaveError> {
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+    if !journal.exists() {
+        return Ok(());
+    }
+    if path.is_file() {
+        let file = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        file.busy_timeout(Duration::from_secs(3))?;
+        // The first read takes the journal back.
+        match file.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0)) {
+            Ok(_) => return Ok(()),
+            Err(problem)
+                if matches!(
+                    problem.sqlite_error_code(),
+                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+                ) => {}
+            Err(problem) => return Err(problem.into()),
+        }
+    }
+    // It belongs to a file that is gone or can't be read any more.
+    std::fs::remove_file(journal)?;
+    Ok(())
 }
 
 fn write_part(
@@ -106,35 +227,40 @@ fn write_part(
     file.pragma_update(None, "synchronous", "FULL")?;
     file.pragma_update(None, "application_id", APPLICATION)?;
     file.pragma_update(None, "user_version", FORMAT)?;
-    let id = RandomState::new().build_hasher().finish() as i64;
+    let id = made_up();
     let size = [document.width(), document.height()];
-    let empty = Saved { path: path.to_owned(), id, saves: 0, size, stamps: HashMap::new() };
+    let (path, mark, stamps) = (path.to_owned(), Mark::NONE, HashMap::new());
+    let empty = Saved { path, other: None, mark, id, saves: 0, size, stamps };
+    // On a Mac this is what makes the disk write it, before it takes the place of the old file.
+    file.pragma_update(None, "fullfsync", true)?;
     let changes = file.transaction()?;
     changes.execute_batch(TABLES)?;
-    let saved = write_changes(&changes, document, desk, &empty)?;
+    let saved = write_changes(&changes, document, desk, &empty.path, &empty)?;
     changes.commit()?;
     file.close().map_err(|(_, problem)| problem)?;
     Ok(saved)
 }
 
-/// Writes only what has changed. `None`: this is not the file from the last time any more.
-fn update(document: &Document, desk: &Desk, last: &Saved) -> Result<Option<Saved>, SaveError> {
-    if last.size != [document.width(), document.height()] {
-        // Every tile has another place now.
-        return Ok(None);
-    }
-    let Ok(mut file) = Connection::open_with_flags(&last.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-    else {
+/// Writes only what has changed. Nothing comes back if this is not the file from the last time
+/// any more, or if everything has to be written again.
+fn update(
+    document: &Document,
+    desk: &Desk,
+    path: &Path,
+    last: &Saved,
+) -> Result<Option<Saved>, SaveError> {
+    let Ok(mut file) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
         return Ok(None);
     };
     file.busy_timeout(Duration::from_secs(3))?;
-    file.pragma_update(None, "synchronous", "FULL")?;
+    // Waits until the journal is really gone too. If it came back after a power cut, it would
+    // take this save back.
+    file.pragma_update(None, "synchronous", "EXTRA")?;
     // Only there on a Mac, where the disk otherwise only promises to write.
     file.pragma_update(None, "fullfsync", true)?;
-    let number = |name: &str| -> Result<i64, rusqlite::Error> {
-        file.query_row("SELECT value FROM info WHERE name = ?1", [name], |row| row.get(0))
-    };
-    if number("id").ok() != Some(last.id) || number("saves").ok() != Some(last.saves) {
+    let same = |file: &Connection| numbers(file).ok() == Some([last.id, last.saves]);
+    // Every tile has another place if the size is another one.
+    if !same(&file) || last.size != [document.width(), document.height()] {
         return Ok(None);
     }
     // An older kind of file has no place for some of what is there now.
@@ -149,9 +275,18 @@ fn update(document: &Document, desk: &Desk, last: &Saved) -> Result<Option<Saved
         return Ok(None);
     }
     let changes = file.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let saved = write_changes(&changes, document, desk, last)?;
+    // A second Drawer can have saved while this one waited for its turn.
+    if !same(&changes) {
+        return Ok(None);
+    }
+    let saved = write_changes(&changes, document, desk, path, last)?;
     changes.commit()?;
     file.close().map_err(|(_, problem)| problem)?;
+    // A program that syncs folders can have put another file here while this one was written to.
+    // Then the drawing is not in it. Windows does not allow that.
+    if cfg!(unix) && saved.is_at(path) == Some(false) {
+        return Ok(None);
+    }
     Ok(Some(saved))
 }
 
@@ -159,6 +294,7 @@ fn write_changes(
     file: &Transaction,
     document: &Document,
     desk: &Desk,
+    path: &Path,
     last: &Saved,
 ) -> Result<Saved, SaveError> {
     let mut stamps = HashMap::new();
@@ -199,7 +335,8 @@ fn write_changes(
         )?;
     }
 
-    let saves = last.saves + 1;
+    // Not a count: two copies of a drawing that are each saved once more would count the same.
+    let saves = made_up();
     let mut put = file.prepare("INSERT OR REPLACE INTO info VALUES (?1, ?2)")?;
     put.execute(params!["id", last.id])?;
     put.execute(params!["saves", saves])?;
@@ -224,7 +361,13 @@ fn write_changes(
 
     file.execute("DELETE FROM preview", [])?;
     file.execute("INSERT INTO preview VALUES (?1)", [small_picture(document)])?;
-    Ok(Saved { path: last.path.clone(), id: last.id, saves, size: last.size, stamps })
+    let (path, mark) = (path.to_owned(), Mark::of(path));
+    Ok(Saved { path, mark, other: None, id: last.id, saves, size: last.size, stamps })
+}
+
+/// A number that no other file and no other save has.
+fn made_up() -> i64 {
+    RandomState::new().build_hasher().finish() as i64
 }
 
 pub(crate) fn color_text([r, g, b]: [u8; 3]) -> String {

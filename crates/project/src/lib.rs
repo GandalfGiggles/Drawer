@@ -6,6 +6,9 @@ use canvas::View;
 
 mod error;
 mod export;
+#[cfg(target_os = "macos")]
+mod mac_picture;
+mod moved;
 mod open;
 mod picture;
 mod save;

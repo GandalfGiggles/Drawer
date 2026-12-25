@@ -57,5 +57,44 @@ fn write(document: &Document, path: &Path, paper: bool) -> std::io::Result<()> {
     rows.finish()?;
     picture.finish()?;
     file.flush()?;
-    file.get_ref().sync_all()
+    to_disk(file.get_ref())
+}
+
+/// Makes the disk really write the file. Many network drives on a Mac can't be asked to do that
+/// all the way and say so, then they are asked for the ordinary thing.
+#[cfg(target_os = "macos")]
+fn to_disk(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Not supported (45, 102), or not for this kind of file (19, 22, 25).
+    match file.sync_all() {
+        Err(problem) if matches!(problem.raw_os_error(), Some(19 | 22 | 25 | 45 | 102)) => {
+            unsafe extern "C" {
+                fn fsync(file: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // SAFETY: this is how fsync(2) is declared, and `file` is open while it runs.
+            match unsafe { fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn to_disk(file: &File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drive_that_cant_flush_all_the_way_is_asked_for_less() {
+        // Refuses it just as such a drive does, and takes the ordinary request.
+        let file = File::options().write(true).open("/dev/null").unwrap();
+        assert!(file.sync_all().is_err());
+        to_disk(&file).unwrap();
+    }
 }
