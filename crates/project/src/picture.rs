@@ -1,7 +1,7 @@
 //! Opens pictures of other programs, such as photos.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use canvas::{Document, MAX_SIDE, TILE, Tile, pixel};
@@ -43,6 +43,16 @@ pub fn open_picture(path: &Path) -> Result<Document, OpenError> {
         // Such as a photo of an iPhone.
         #[cfg(target_os = "macos")]
         Err(OpenError::UnknownPicture) => crate::mac_picture::read(path)?,
+        picture => picture?,
+    };
+    into_document(&picture)
+}
+
+/// The same with a picture that is in no file, such as one from the clipboard.
+pub fn read_picture(bytes: &[u8]) -> Result<Document, OpenError> {
+    let picture = match read(Cursor::new(bytes)) {
+        #[cfg(target_os = "macos")]
+        Err(OpenError::UnknownPicture) => crate::mac_picture::read_bytes(bytes)?,
         picture => picture?,
     };
     into_document(&picture)

@@ -169,7 +169,9 @@ fn read_desk(file: &Connection, usual: Desk) -> Result<Desk, OpenError> {
         number("view_angle", -10.0, 10.0)?,
     );
     let view = match view {
-        (Some(x), Some(y), Some(zoom), Some(angle)) => Some(View { middle: [x, y], zoom, angle }),
+        (Some(x), Some(y), Some(zoom), Some(angle)) => {
+            Some(View { middle: [x, y], zoom, angle, mirrored: false })
+        }
         _ => None,
     };
     let size = number("brush_size", 0.1, 5000.0)?.map(|size| size as f32);

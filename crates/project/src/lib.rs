@@ -14,9 +14,9 @@ mod picture;
 mod save;
 
 pub use error::{OpenError, SaveError};
-pub use export::export;
+pub use export::{ExportAs, copy, export, png};
 pub use open::{Opened, open};
-pub use picture::{PICTURES, is_drawing, open_picture};
+pub use picture::{PICTURES, is_drawing, open_picture, read_picture};
 pub use save::{Saved, save};
 
 /// Written into every file. A file with a higher number comes from a newer Drawer.
