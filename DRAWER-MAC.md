@@ -12,7 +12,7 @@ A plain, very fast drawing app in Rust (winit, wgpu, egui) for Windows and Mac, 
 
 **Speed is the reason it exists.** The goal is 180 pictures a second, 160 at the least. On a Mac screen of 60 Hz no more than 60 can be seen, so there the lag from hand to screen matters, and tests without a window show how much room is left.
 
-**Nothing of it was ever built or run on a Mac.** Expect small compile errors. Everything about the Mac below comes from reading code and documentation, so check it.
+**Since 24 December 2026 it runs on a Mac too** (M1, macOS 26), and sections 3 to 6 are done. They stay here because they say why things are as they are. How the Mac does it now is under "What is different on a Mac" further down. Never tried so far: a real pen on the Mac, real fingers on a trackpad, and a photo or raw file that came out of a camera.
 
 ## 2. How to work with this user
 
@@ -123,27 +123,45 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 
 - Five threads: window (only passes on what the hand does), painter (with up to 4 helpers), panels, display, files. A slow panel or disk never delays a line.
 - A `.drawer` file is an SQLite database: layers, tiles, a small preview, view and brush. The first save writes a new file and renames it; later ones change only the tiles that changed, in one step that either happens fully or not at all.
-- Autosave: every 15 seconds, if something is unsaved and new, into `Drawer data\recovery` beside `Drawer.exe` (Mac: `~/Library/Application Support/Drawer/recovery`), never into the user's file. The recovery file goes away as soon as the drawing is saved or closed on purpose. After a crash the next Drawer asks: Restore, Not now (asks again next time), Delete it. Each running Drawer holds a lock file, so two at once don't take each other's work.
+- If somebody else has changed the file since it was opened, such as on the other computer, nothing is lost: the drawing gets the file, and the other version stays beside it as `cat (other version).drawer`. A message says so. The file knows it by two made-up numbers: one for the file, and one that every save makes anew.
+- Autosave: every 15 seconds, if something is unsaved and new, into `Drawer data\recovery` beside `Drawer.exe` (Mac: `~/Library/Application Support/Drawer/recovery`), never into the user's file. The recovery file goes away as soon as the drawing is saved or closed on purpose. After a crash the next Drawer asks: Restore, Not now (asks again next time), Delete it. The copy of the crash is deleted only once the restored drawing is on the screen and in an autosave of its own; until then something else could be drawn, asked or closed. Each running Drawer holds a lock file, so two at once don't take each other's work.
 - **The file format is 2** since stage 5 (opacity, blend mode, visibility and lock of layers). Files of format 1 open and become format 2 at the next save; an older Drawer refuses format 2 politely.
 - Layers: the layers below and above the active one are flattened once per tile (`canvas\src\flat.rs`) and used again while drawing, so many layers cost little. Blend modes are only Normal, Multiply and Screen, because this works exactly only for them.
 - Something that is moved is shown by the graphics chip (`render\src\sheet.wgsl`); the drawing does not change until it lands, then the processor calculates it (`canvas\src\lift.rs`). Whole moves, flips and quarter turns are exact. While it is lifted and when it lands, the screen waits for all tiles, so nothing flickers.
 - Everything but strokes is in `app\src\edit.rs`. Selections can be undone but are not in the file.
-- Photos: `project\src\picture.rs` reads PNG, JPEG, WebP and BMP (libraries `image` and `moxcms`), turns them as the camera says, and changes the strong colors of phones to the usual ones. A photo becomes a drawing without a file, so saving asks for a name and never touches the photo. Export is still only PNG.
+- Photos: `project\src\picture.rs` reads PNG, JPEG, WebP and BMP (libraries `image` and `moxcms`), turns them as the camera says, and changes the strong colors of phones to the usual ones. On a Mac the system reads what these libraries can't, such as HEIC, TIFF and the raw files of cameras (`project\src\mac_picture.rs`). A photo becomes a drawing without a file, so saving asks for a name and never touches the photo. Export is still only PNG.
 - Crop and resize are in `canvas\src\size.rs`. An undo step with another size keeps all tiles of the drawing there was, and the next save writes a new file, because every tile has another place.
 - Colors: the calculation is in `canvas\src\adjust.rs`, and once more in `sheet.wgsl` for the picture while the sliders move. **Change both together**; a test compares them (`new_colors_look_the_same_before_and_after`).
 - Another tool keeps new colors and a moved piece, but only `Enter` or Done crops.
 - egui: never ask one thing inside of `ui.data_mut`, it waits for itself. And a slider says `changed` for mere rounding.
 - Kind and opacity of the brush are extra rows in the file. Each brush, and each as an eraser, remembers its size and opacity until Drawer closes; the file keeps only the brush in use.
 - Look at all brushes: `DRAWER_SAMPLES=picture.png cargo test --release -p app -- --ignored brush_samples`.
-- The pen: `app\src\platform.rs` takes the pointer messages of Windows before winit does, because winit makes fingers of pens and gives old places the newest pressure. Every place since the last message is used, without the guesses of Windows. On the Mac nothing reads pressure yet: winit doesn't pass it on, so it needs a small part of its own.
+- The pen: `app\src\platform.rs` takes the pointer messages of Windows before winit does, because winit makes fingers of pens and gives old places the newest pressure. Every place since the last message is used, without the guesses of Windows. A Mac does it another way, see below.
 - Own brushes: `brush\src\own.rs` draws them, `app\src\maker.rs` is the panel, `app\src\shelf.rs` the files. Each brush is a text file in `brushes` beside the `recovery` folder and can be copied to another computer. Changes are kept by themselves, at most 15 seconds later and when Drawer closes. A drawing only remembers the number of the brush (`brush_own`), not the brush. Without it, ink is chosen.
 - Marks of an own brush add up to the tone of the tip but never further, so grain and soft edges stay. Own tips are 256 x 256 pixels, so they get soft when a brush is much bigger than that.
 - `settings.txt` beside the `recovery` folder keeps the frame rate, "thinner when quick" and the pen setting.
 - `code\crates\project\tests\format-1.drawer` and `format-2.drawer` are files of these formats. **They have to open for ever.** If the format changes, add a new sample and keep the old one.
 - `app\src\home.rs` finds the folder for all of this. If there is no `Drawer data` yet, it makes one with a copy of what is in `%LOCALAPPDATA%\Drawer`, where everything was until stage 6; the old folder stays. Where nothing can be written beside the program, the old place is used.
-- The icon: `scripts\icon.ps1` draws it from circles and lines (no font), `app\build.rs` puts it into the program with the library `winresource`, which works with both toolchains.
-- The licences: `scripts\licences.ps1` collects them into `app\licences.txt`, which is inside of the program. **Run it after every change of libraries**; `build.ps1 -Check` fails otherwise.
+- The icon: `scripts\icon.ps1` draws it from circles and lines (no font), `app\build.rs` puts it into the program with the library `winresource`, which works with both toolchains. For the Mac `scripts/icon-mac.py` draws the same "Dih" at every size, as a rounded sheet with a margin, into `app\icon.icns`. Run it again if `icon.ps1` changes.
+- The licences: `scripts\licences.ps1` collects them into `app\licences.txt`, which is inside of the program. **Run it after every change of libraries**; `build.ps1 -Check` fails otherwise. The Mac program has its own list, `app\licences-mac.txt`, from `scripts/licences-mac.py`; `build-mac.sh --check` fails if that one is old.
+- On the Mac `scripts/build-mac.sh` makes `Drawer.app` in `Drawer/app` (`--check`, `--run`, `--into FOLDER`). No installer. It has no Apple certificate, only the ad-hoc signature that is needed to run it.
 - The keys are all in `app\src\keys.rs`, what differs on Windows in `app\src\platform.rs`.
+
+## What is different on a Mac
+
+- `app/src/mac.rs` talks to AppKit, and `platform.rs` is the only door to it. The rest of the code asks for `target_os` only where a sentence or a small number differs.
+- The pen: OpenTabletDriver sends a mouse there, whose events also say how hard the pen presses, how it leans and which end it is. `watch_pens` keeps that for each event right before winit gets it, so the places come from winit as for a mouse. A side button of the pen does not end a line.
+- The trackpad: two fingers move the drawing, pinching zooms and turning two fingers turns it, all around the pointer. A wheel still zooms: `Scrolling::is_wheel` tells them apart.
+- `Cmd+Q`, "Quit" in the Dock and logging out ask about unsaved work. If the system insists, the work is rescued for the next start.
+- A drawing that gets another name or folder in Finder while it is open stays the same drawing: the next save goes to where it is now (`project/src/moved.rs`).
+- Finder opens files with `Drawer.app`, also while it runs already. They come through the delegate of winit, which gets two more methods (`listen`).
+- macOS asks once for each folder like Documents or Desktop whether Drawer may use it, and again after each new build, because its signature is only ad hoc. After "Don't Allow" saving fails there, with a message.
+- winit has to wait for the main thread for nearly everything about a window. So no other thread asks the window anything, or closing could hang.
+- The window waits unseen for its first picture. It comes back where it was, and never bigger than the screen.
+- Nobody sees a window that is hidden or covered, and the Mac gives no pictures for it. Drawer rests then.
+- The threads that draw say that they are urgent (`hurry`), so a busy Mac does not make lines late.
+- Letters that the fonts inside Drawer lack, such as those of Hindi and Chinese, come from the fonts of the Mac (`mac_letters.rs`).
+- Photos of an iPhone, TIFF, GIF and the raw files of cameras are read by the Mac (`project/src/mac_picture.rs`).
 
 ## Controls
 
@@ -171,21 +189,24 @@ Paths with `\` are inside of `crates\` in the repository unless they say otherwi
 | Zoom at the pointer | wheel, `Cmd` `+` and `-` |
 | Turn | `Shift` + wheel, or hold `R` and drag |
 | Move | hold `Space` and drag, or drag with the middle button |
+| On the trackpad of a Mac | two fingers move, pinching zooms, turning turns, a double tap with two fingers shows the whole drawing or 100% |
 | Whole drawing / 100% | `Cmd+0` / `Cmd+1` |
 | Brush size | `[` and `]` |
 | Undo / redo | `Cmd+Z` / `Cmd+Shift+Z` or `Cmd+Y` |
 | Save / as / numbered copy | `Cmd+S` / `Cmd+Shift+S` / `Cmd+Alt+S` |
 | Open / new | `Cmd+O` / `Cmd+N` |
 
-## Known problems on Windows
+## Known problems
 
 - Ink of 1000 px over 20 full layers: about 145 fps on a busy PC.
 - Soft and textured brushes of 1000 px reach about 160 to 175 fps at 4K, ink of 2000 px about 150. The goal is 180.
 - The first save of a big painted drawing takes longer than the goal of 1 second.
 - Resizing is refused if all layers together would need more than 2 GB.
-- Drawer has no TIFF, no HEIC (many iPhone photos) and no camera RAW.
+- Drawer has no TIFF, no HEIC (many iPhone photos) and no camera RAW. On a Mac it opens them.
 - A crash can lose the last 15 seconds.
 - Damaged pixels inside a file are not noticed, because there is no checksum. Damaged structure is refused with a message.
-- Trackpads: two fingers zoom instead of moving the drawing. Look at that on the Mac.
-- A finger on a touch screen does not draw. Pen pressure on the Mac is not built.
-- The program is not signed, so Windows can warn about an unknown publisher on another PC.
+- On a trackpad of a Windows computer two fingers zoom instead of moving the drawing.
+- A finger on a touch screen does not draw.
+- The program is not signed, so Windows can warn about an unknown publisher on another PC, and another Mac will not open `Drawer.app` with a double click if it was downloaded.
+- Names with several words in Arabic or Hebrew show the words in the wrong order, and emojis are boxes. On Windows all letters but those of Europe are boxes.
+- A layer or color change over a full 4000 × 4000 layer begins with one late picture (about 0.07 seconds on an M1).

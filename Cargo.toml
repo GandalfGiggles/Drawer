@@ -16,6 +16,8 @@ input = { path = "crates/input" }
 project = { path = "crates/project" }
 render = { path = "crates/render" }
 
+# What winit uses on a Mac, in the same versions.
+block2 = "0.5.1"
 bytemuck = { version = "1.25", features = ["derive"] }
 # The fonts have open licences (OFL and Ubuntu) that allow them inside a paid app.
 egui = { version = "0.38.1", features = ["default_fonts"] }
@@ -25,12 +27,17 @@ egui-winit = { version = "0.38.1", default-features = false, features = ["clipbo
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 moxcms = "0.8.2"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+objc2 = "0.5.2"
+objc2-app-kit = "0.2.2"
+objc2-foundation = "0.2.2"
 png = "0.18.1"
 pollster = "1.0.3"
 rayon = "1.12"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 # SQLite itself is public domain. "bundled" builds it from source, the same on every computer.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "blob"] }
+# Reads fonts, in the same version that egui uses.
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 # egui-wgpu 0.38 needs wgpu 30, so the two are updated together.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
 # The same version that winit uses, so nothing is built twice.
