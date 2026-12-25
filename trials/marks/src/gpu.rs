@@ -48,15 +48,16 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(adapter: &wgpu::Adapter) -> Self {
-        let timing =
+        let needed =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-        let timing = adapter.features() & timing;
+        let timing = adapter.features() & needed;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: timing,
             ..Default::default()
         }))
         .expect("no device");
-        let clock = (!timing.is_empty()).then(|| Clock {
+        // The chip of a Mac has only one of them, which is not enough.
+        let clock = (timing == needed).then(|| Clock {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: None,
                 ty: wgpu::QueryType::Timestamp,
