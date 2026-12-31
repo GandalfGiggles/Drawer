@@ -65,14 +65,24 @@ pub struct PanelPicture {
     pub pixels_per_point: f32,
 }
 
+/// The whole drawing once more, small, in a part of the window. The panels leave a hole there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thumbnail {
+    /// Its places are in pixels of the whole window too.
+    pub look: Look,
+    pub lines: Lines,
+    /// Left, top, width and height in pixels, all inside of the window.
+    pub part: [u32; 4],
+}
+
 /// What is new since the last frame.
 #[derive(Default)]
 pub struct News {
     /// Another drawing has this size.
     pub started: Option<[u32; 2]>,
-    /// Space is needed for something that is lifted: its size, and whether layers are above it.
+    /// Space is needed for something that is lifted: its size, and whether layers are above it or clipped to it.
     /// Nothing inside: not any more.
-    pub lift: Option<Option<([u32; 2], bool)>>,
+    pub lift: Option<Option<([u32; 2], [bool; 2])>>,
     /// The new selection, as `Mask::picture` makes it. Nothing inside: there is none now.
     pub selection: Option<Option<SelectionPicture>>,
     /// Which picture, column, row and pixels of changed tiles.
@@ -269,6 +279,7 @@ impl Screen {
         news: News,
         look: &Look,
         lines: &Lines,
+        thumbnail: Option<&Thumbnail>,
         panels: &PanelPicture,
     ) {
         for delta in &news.textures {
@@ -303,8 +314,16 @@ impl Screen {
                 ..Default::default()
             })
             .forget_lifetime();
-        self.sheet.draw(&self.queue, &mut pass, look, size);
+        self.sheet.draw(&self.queue, &mut pass, look, size, None);
         self.lines.draw(&self.device, &mut pass, lines, size);
+        // The window can have become smaller in the meantime.
+        let fits =
+            |part: &[u32; 4]| (0..2).all(|i| part[i + 2] > 0 && part[i] + part[i + 2] <= size[i]);
+        if let Some(Thumbnail { look, lines, part }) = thumbnail.filter(|there| fits(&there.part)) {
+            self.sheet.draw(&self.queue, &mut pass, look, size, Some(*part));
+            self.lines.draw(&self.device, &mut pass, lines, size);
+            pass.set_scissor_rect(0, 0, size[0], size[1]);
+        }
         self.panels.render(&mut pass, shapes, &area);
         drop(pass);
 
@@ -326,7 +345,7 @@ impl Screen {
     fn start_news(
         &mut self,
         started: Option<[u32; 2]>,
-        lift: Option<Option<([u32; 2], bool)>>,
+        lift: Option<Option<([u32; 2], [bool; 2])>>,
         selection: Option<Option<SelectionPicture>>,
     ) {
         if let Some(size) = started {

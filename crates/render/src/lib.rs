@@ -10,5 +10,5 @@ mod sheet;
 pub use lines::Lines;
 pub use meter::{Effort, FrameMeter, FrameStats, Summary, summarize};
 pub use pace::{FrameRate, Pace};
-pub use screen::{Frame, News, PanelPicture, Screen, ScreenError};
-pub use sheet::{Lifted, Look, Part, Ring, SelectionPicture};
+pub use screen::{Frame, News, PanelPicture, Screen, ScreenError, Thumbnail};
+pub use sheet::{Lifted, Look, MarkShape, Part, PointerMark, Ring, SelectionPicture};
