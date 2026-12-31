@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::flat::{Blend, merged, on_paper};
+use crate::flat::{Blend, clipped_into, merged, on_paper};
+use crate::folder::Folder;
 use crate::mask::Mask;
 use crate::tile::{TILE, Tile, Tiles, pixel_parts};
 
@@ -24,11 +25,24 @@ pub struct LayerInfo {
     pub blend: Blend,
     /// Paint only goes where some is already.
     pub locked: bool,
+    /// Only seen where the next layer below it that is not clipped has paint.
+    pub clipped: bool,
+    /// The number of the folder that it is in, or 0.
+    pub folder: u32,
 }
 
 impl LayerInfo {
     pub fn new(id: u32, name: String) -> Self {
-        Self { id, name, shown: true, opacity: 1.0, blend: Blend::Normal, locked: false }
+        Self {
+            id,
+            name,
+            shown: true,
+            opacity: 1.0,
+            blend: Blend::Normal,
+            locked: false,
+            clipped: false,
+            folder: 0,
+        }
     }
 }
 
@@ -47,8 +61,13 @@ pub struct Document {
     pub paper: [u8; 3],
     /// From the lowest to the highest.
     pub layers: Vec<Layer>,
+    /// In no order. The layers of one lie one after the other, and there is always one.
+    pub folders: Vec<Folder>,
     /// The place in `layers` of the one that is drawn on.
     pub active: usize,
+    /// The numbers of other layers that are meant together with the active one, for what can be
+    /// done with several. Some may not be there any more. It is not saved, and no step of undo.
+    pub also: Vec<u32>,
     /// Only in here can anything change. `None` is everywhere.
     pub selection: Option<Arc<Mask>>,
 }
@@ -78,8 +97,9 @@ impl Document {
         if !fits(width) || !fits(height) {
             return Err(SizeError);
         }
-        let (layers, active, selection) = (Vec::new(), 0, None);
-        Ok(Self { width, height, paper: [255; 3], layers, active, selection })
+        let (layers, folders, active, selection) = (Vec::new(), Vec::new(), 0, None);
+        let also = Vec::new();
+        Ok(Self { width, height, paper: [255; 3], layers, folders, active, also, selection })
     }
 
     pub(crate) fn no_tiles(&self) -> Tiles {
@@ -141,12 +161,16 @@ impl Document {
         self.layers.iter().map(|layer| layer.info.id).max().unwrap_or(0) + 1
     }
 
-    /// An empty layer above the active one, which it becomes.
+    /// An empty layer above the active one, which it becomes. Between clipped layers it is
+    /// clipped too, so that the others stay as they are.
     pub fn new_layer(&mut self) {
         let names = |name: &str| self.layers.iter().any(|layer| layer.info.name == name);
         let number = (self.layers.len() + 1..).find(|n| !names(&format!("Layer {n}")));
         let name = format!("Layer {}", number.expect("some number is free"));
-        let layer = Layer { info: LayerInfo::new(self.free_id(), name), tiles: self.no_tiles() };
+        let folder = self.active_layer().info.folder;
+        let clipped = self.group_of(self.active).end > self.active + 1;
+        let info = LayerInfo { clipped, folder, ..LayerInfo::new(self.free_id(), name) };
+        let layer = Layer { info, tiles: self.no_tiles() };
         self.active += 1;
         self.layers.insert(self.active, layer);
     }
@@ -165,34 +189,65 @@ impl Document {
         if self.layers.len() < 2 {
             return false;
         }
+        // What was clipped to it is not suddenly clipped to something else.
+        let group = self.group_of(self.active);
+        if group.start == self.active {
+            self.layers[group].iter_mut().for_each(|layer| layer.info.clipped = false);
+        }
         self.layers.remove(self.active);
         self.active = self.active.saturating_sub(1);
+        self.forget_empty_folders();
         true
     }
 
-    /// Moves a layer to another place, counted from the lowest. The active one stays active.
-    pub fn move_layer(&mut self, id: u32, place: usize) {
-        let active = self.active_layer().info.id;
-        if let Some(now) = self.place_of(id) {
-            let layer = self.layers.remove(now);
-            self.layers.insert(place.min(self.layers.len()), layer);
+    /// Why the active layer can't be merged with the one below, if so.
+    pub fn no_merge(&self) -> Option<&'static str> {
+        let Some(below) = self.active.checked_sub(1) else {
+            return Some("There is no layer below");
+        };
+        let (high, low) = (&self.active_layer().info, &self.layers[below].info);
+        let clips = self
+            .layers
+            .get(self.active + 1)
+            .is_some_and(|next| next.info.clipped && next.info.folder == high.folder);
+        if high.folder != low.folder {
+            Some("The layer below is not in the same folder")
+        } else if !(self.is_seen(self.active) && self.is_seen(below)) {
+            Some("One of the two layers is hidden")
+        } else if !high.clipped && low.clipped {
+            Some("The layer below is clipped. Merge that one down first")
+        } else if !high.clipped && clips {
+            Some("Merge the layer above first, which is clipped to this one")
+        } else {
+            None
         }
-        self.active = self.place_of(active).unwrap_or(0);
     }
 
     /// Makes one layer of the active one and the one below.
     pub fn merge_down(&mut self) -> bool {
-        let Some(below) = self.active.checked_sub(1) else { return false };
+        if self.no_merge().is_some() {
+            return false;
+        }
+        let below = self.active - 1;
+        let into = self.group_of(self.active).start == below;
         let high = self.layers.remove(self.active);
         let low = &mut self.layers[below];
         let tiles: Vec<_> = (0..low.tiles.len())
             .into_par_iter()
-            .map(|index| merged(low, &high, index).map(|pixels| Tile::from_pixels(&pixels)))
+            .map(|index| {
+                if into {
+                    let low = low.tiles.get(index)?;
+                    return Some(clipped_into(low, &high, index));
+                }
+                merged(low, &high, index).map(|pixels| Tile::from_pixels(&pixels))
+            })
             .collect();
         for (index, tile) in tiles.into_iter().enumerate() {
             low.tiles.set(index, tile);
         }
-        low.info.opacity = 1.0;
+        if !into {
+            low.info.opacity = 1.0;
+        }
         self.active = below;
         true
     }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use crate::bend::{Bend, Unbend};
 use crate::document::Document;
 use crate::flat::Blend;
 use crate::mask::{Cover, Mask};
@@ -20,6 +21,8 @@ pub struct Placement {
     pub scale: [f64; 2],
     /// Clockwise, in radians.
     pub angle: f64,
+    /// It is bent before everything else.
+    pub bend: Bend,
 }
 
 /// Left, top, right and bottom of a piece, in pixels of the drawing. The last two are outside.
@@ -29,13 +32,18 @@ fn middle([left, top, right, bottom]: Bounds) -> [f64; 2] {
     [(left + right) as f64 / 2.0, (top + bottom) as f64 / 2.0]
 }
 
+fn in_pixels([left, top, right, bottom]: Bounds, place: [f64; 2]) -> [f64; 2] {
+    let along = |from: usize, to: usize, at: f64| from as f64 + at * (to - from) as f64;
+    [along(left, right, place[0]), along(top, bottom, place[1])]
+}
+
 impl Placement {
     /// Where it was.
     pub fn at_home(bounds: Bounds) -> Self {
-        Self { middle: middle(bounds), scale: [1.0; 2], angle: 0.0 }
+        Self { middle: middle(bounds), scale: [1.0; 2], angle: 0.0, bend: Bend::NONE }
     }
 
-    /// Where a place of the drawing that was lifted is now.
+    /// Where a place of the drawing that was lifted is now, apart from the bend.
     pub fn put(&self, bounds: Bounds, place: [f64; 2]) -> [f64; 2] {
         let (sin, cos) = self.angle.sin_cos();
         let from = middle(bounds);
@@ -54,6 +62,11 @@ impl Placement {
         ]
     }
 
+    /// The same with the bend. The place is counted in sizes of the piece.
+    pub fn put_bent(&self, bounds: Bounds, place: [f64; 2]) -> [f64; 2] {
+        self.put(bounds, in_pixels(bounds, self.bend.put(place)))
+    }
+
     /// From the upper left corner clockwise.
     pub fn corners(&self, [left, top, right, bottom]: Bounds) -> [[f64; 2]; 4] {
         let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
@@ -63,7 +76,8 @@ impl Placement {
     /// Only moved, flipped or turned by quarters. Then every pixel can stay as it is.
     pub fn is_exact(&self) -> bool {
         let quarters = self.angle / FRAC_PI_2;
-        self.scale.iter().all(|scale| scale.abs() == 1.0)
+        self.bend.is_none()
+            && self.scale.iter().all(|scale| scale.abs() == 1.0)
             && (quarters - quarters.round()).abs() < 1e-9
     }
 
@@ -137,6 +151,19 @@ impl Piece {
         Some(Self { bounds, tiles, rest, selection: document.selection.clone() })
     }
 
+    /// Something that is only shown. Nothing stays where it was.
+    pub(crate) fn made_of(bounds: Bounds, tiles: Tiles, from: Vec<usize>) -> Self {
+        let rest = from.into_iter().map(|index| (index, None)).collect();
+        Self { bounds, tiles, rest, selection: None }
+    }
+
+    /// Goes the same way as others, that have these bounds together. Only one of them has to take
+    /// the selection along.
+    pub(crate) fn goes_with(&mut self, bounds: Bounds, with_selection: bool) {
+        self.bounds = bounds;
+        self.selection = self.selection.take().filter(|_| with_selection);
+    }
+
     pub fn bounds(&self) -> Bounds {
         self.bounds
     }
@@ -163,7 +190,7 @@ impl Piece {
             rest.set(*index, tile.clone());
         }
         let source = Source::new(self, placement);
-        let there = around(&placement.corners(self.bounds));
+        let there = around(&source.corners());
         let new: Vec<_> = (0..rest.len())
             .into_par_iter()
             .map(|index| {
@@ -206,6 +233,7 @@ impl Piece {
             let [left, top, right, bottom] = selection.bounds().unwrap_or(self.bounds);
             let corners = [[left, top], [right, top], [right, bottom], [left, bottom]]
                 .map(|corner| placement.put(self.bounds, corner.map(|v| v as f64)));
+            let corners = if source.unbend.is_some() { source.corners() } else { corners };
             let rows = around(&corners)[1].clone();
             let row = |y: f64| (y.max(0.0) as usize).min(document.height() as usize);
             let mask = Mask::from_covers(
@@ -213,7 +241,7 @@ impl Piece {
                 document.height(),
                 row(rows.start)..row(rows.end.ceil()),
                 |x, y| {
-                    let at = placement.back(self.bounds, [x as f64 + 0.5, y as f64 + 0.5]);
+                    let Some(at) = source.back([x as f64 + 0.5, y as f64 + 0.5]) else { return 0 };
                     if at.iter().any(|&at| at < 0.0) {
                         return 0;
                     }
@@ -314,6 +342,22 @@ struct Source<'a> {
     /// For everything that is not exact: the pixels, made smaller if the piece gets smaller.
     /// Otherwise fine lines would break up.
     small: Option<Small>,
+    /// If it is bent.
+    unbend: Option<Unbend>,
+}
+
+/// How long something is on a bent piece that was one long before, sideways and down.
+fn usual_length(bend: &Bend) -> [f64; 2] {
+    let ends = |i: usize| {
+        let at = i as f64 / 4.0;
+        [([0.0, at], [1.0, at]), ([at, 0.0], [at, 1.0])]
+    };
+    let mut sums = [0.0; 2];
+    for (sum, (from, to)) in (0..5).flat_map(|i| (0..2).zip(ends(i))) {
+        let [from, to] = [from, to].map(|place| bend.put(place));
+        sums[sum] += (to[0] - from[0]).hypot(to[1] - from[1]) / 5.0;
+    }
+    sums
 }
 
 struct Small {
@@ -328,7 +372,8 @@ impl<'a> Source<'a> {
         let small = (!placement.is_exact()).then(|| {
             let [left, top, right, bottom] = piece.bounds;
             let size = [right - left, bottom - top];
-            let step = placement.scale.map(|scale| {
+            let [across, down] = usual_length(&placement.bend);
+            let step = [placement.scale[0] * across, placement.scale[1] * down].map(|scale| {
                 let mut step = 1;
                 while step < 256 && scale.abs() * 2.0 * step as f64 <= 1.0 {
                     step *= 2;
@@ -351,11 +396,34 @@ impl<'a> Source<'a> {
             });
             Small { pixels: rows.collect(), size: small, step: step.map(|step| step as f64) }
         });
-        Self { piece, placement, small }
+        let unbend = (!placement.bend.is_none()).then(|| placement.bend.back());
+        Self { piece, placement, small, unbend }
+    }
+
+    /// Around everything that it covers now.
+    fn corners(&self) -> [[f64; 2]; 4] {
+        let bounds = self.piece.bounds;
+        let Some(Unbend { start, size, .. }) = &self.unbend else {
+            return self.placement.corners(bounds);
+        };
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|corner| {
+            let place = [0, 1].map(|i| f64::from(start[i] + size[i] * corner[i]));
+            self.placement.put(bounds, in_pixels(bounds, place))
+        })
+    }
+
+    /// Which place was lifted to here.
+    fn back(&self, place: [f64; 2]) -> Option<[f64; 2]> {
+        let bounds = self.piece.bounds;
+        let from = self.placement.back(bounds, place);
+        let Some(unbend) = &self.unbend else { return Some(from) };
+        let at = |i: usize| (from[i] - bounds[i] as f64) / (bounds[i + 2] - bounds[i]) as f64;
+        let (found, _) = unbend.at([at(0) as f32, at(1) as f32])?;
+        Some(in_pixels(bounds, found.map(f64::from)))
     }
 
     fn at(&self, place: [f64; 2]) -> Color {
-        let from = self.placement.back(self.piece.bounds, place);
+        let Some(from) = self.back(place) else { return [0.0; 4] };
         let [left, top, right, bottom] = self.piece.bounds.map(|side| side as f64);
         let Some(small) = &self.small else {
             let inside = from[0] >= left && from[0] < right && from[1] >= top && from[1] < bottom;
@@ -571,8 +639,53 @@ mod tests {
     #[test]
     fn there_and_back_is_the_same_place() {
         let bounds = [10, 20, 110, 70];
-        let placement = Placement { middle: [300.0, 200.0], scale: [-2.0, 0.5], angle: 0.7 };
+        let placement =
+            Placement { middle: [300.0, 200.0], scale: [-2.0, 0.5], angle: 0.7, bend: Bend::NONE };
         let back = placement.back(bounds, placement.put(bounds, [33.0, 44.0]));
         assert!((back[0] - 33.0).abs() < 1e-9 && (back[1] - 44.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_bent_piece_lands_where_its_points_are() {
+        let mut document = Document::new(600, 400).unwrap();
+        let mask = Mask::polygon(
+            600,
+            400,
+            &[[100.0, 100.0], [400.0, 100.0], [400.0, 250.0], [100.0, 250.0]],
+        );
+        // Every part of it has its own color.
+        for index in 0..document.layers[0].tiles.len() {
+            let (column, row) = document.layers[0].tiles.place(index);
+            let mut tile = Tile::empty();
+            for (i, pixel) in Tile::change(&mut tile).iter_mut().enumerate() {
+                let (x, y) = (column * TILE + i % TILE, row * TILE + i / TILE);
+                if x < 600 && y < 400 {
+                    *pixel = 0xff00_0000 | (x as u32 * 255 / 600) | (y as u32 * 255 / 400) << 8;
+                }
+            }
+            document.layers[0].tiles.set(index, Some(tile));
+        }
+        document.selection = Some(mask.into());
+        let piece = Piece::lift(&document).unwrap();
+        assert_eq!(piece.bounds(), [100, 100, 400, 250]);
+        let mut placement = Placement::at_home(piece.bounds());
+        placement.middle[1] += 60.0;
+        placement.bend.0[5] = [0.1, 0.1];
+        placement.bend.0[3] = [0.1, -0.2];
+        piece.land(&mut document, placement);
+        for i in 0..200 {
+            let from = [i % 20, i / 20].map(|i| i as f64);
+            let from = [0.02 + from[0] * 0.05, 0.05 + from[1] * 0.1];
+            let [x, y] = placement.put_bent(piece.bounds(), from);
+            let seen = document.layers[0].tiles.pixel(x as usize, y as usize);
+            let wanted = [(100.0 + from[0] * 300.0) / 600.0, (100.0 + from[1] * 150.0) / 400.0];
+            for side in 0..2 {
+                let seen = f64::from(pixel_parts(seen)[side]);
+                assert!((seen - wanted[side] * 255.0).abs() < 2.0, "{from:?}: {seen} {wanted:?}");
+            }
+            assert_eq!(document.selection.as_ref().unwrap().at(x as usize, y as usize), 255);
+        }
+        // Its old place is empty where nothing covers it now.
+        assert_eq!(document.layers[0].tiles.pixel(110, 110), 0);
     }
 }

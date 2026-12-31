@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::document::{Document, Layer, LayerInfo};
+use crate::folder::Folder;
 use crate::mask::{Cover, Mask};
 use crate::pack::{pack, pack_cover, unpack, unpack_cover};
 use crate::tile::{TILE, Tile};
@@ -22,13 +23,15 @@ const TOGETHER: usize = 256;
 #[derive(Clone, Debug, PartialEq)]
 struct List {
     layers: Vec<LayerInfo>,
+    folders: Vec<Folder>,
     active: u32,
 }
 
 impl List {
     fn of(document: &Document) -> Self {
         let layers = document.layers.iter().map(|layer| layer.info.clone()).collect();
-        Self { layers, active: document.active_layer().info.id }
+        let folders = document.folders.clone();
+        Self { layers, folders, active: document.active_layer().info.id }
     }
 }
 
@@ -62,7 +65,9 @@ impl Change {
     /// Whatever is different. A copy from before costs next to nothing, so anything can be done
     /// to a drawing without counting what it was.
     pub fn between(before: &Document, after: &Document) -> Option<Self> {
-        let list = Some(List::of(before)).filter(|list| list.layers != List::of(after).layers);
+        let now = List::of(after);
+        let list = Some(List::of(before))
+            .filter(|list| (&list.layers, &list.folders) != (&now.layers, &now.folders));
         let selection = (!same_selection(before, after)).then(|| before.selection.clone());
         if size(before) != size(after) {
             let tiles = before.layers.iter().flat_map(|layer| {
@@ -117,14 +122,23 @@ pub fn look_changes(before: &Document, after: &Document) -> Vec<usize> {
     };
     // Where the layers are in both, one under the other.
     let (old_order, new_order) = (kept(before, after), kept(after, before));
-    let look = |info: &LayerInfo| (info.shown, info.opacity, info.blend);
+    // Also what it is clipped to, and its folder.
+    let look = |document: &Document, info: &LayerInfo| {
+        let place = document.place_of(info.id).expect("it is from there");
+        let base = document.group_of(place).start;
+        let base = (base != place).then(|| document.layers[base].info.id);
+        let folder = document.folder(info.folder).map(|folder| (folder.shown, folder.opacity));
+        (info.shown, info.opacity, info.blend, base, folder)
+    };
     for layer in before.layers.iter().chain(&after.layers) {
         let id = layer.info.id;
         let twins = (before.layer(id), after.layer(id));
         let moved = old_order.iter().position(|&other| other == id)
             != new_order.iter().position(|&other| other == id);
         match twins {
-            (Some(old), Some(new)) if !moved && look(&old.info) == look(&new.info) => {
+            (Some(old), Some(new))
+                if !moved && look(before, &old.info) == look(after, &new.info) =>
+            {
                 for (index, changed) in changed.iter_mut().enumerate() {
                     *changed |= !same_tile(old.tiles.get(index), new.tiles.get(index));
                 }
@@ -396,6 +410,7 @@ impl History {
                 let tiles = layers.swap_remove(place.expect("added above")).tiles;
                 document.layers.push(Layer { info, tiles });
             }
+            document.folders = list.folders;
             document.active = document.place_of(list.active).unwrap_or(0);
         }
         if let Some(selection) = &mut step.selection {

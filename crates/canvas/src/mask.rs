@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::tile::TILE;
+use crate::tile::{TILE, Tiles, pixel_parts};
 
 const FULL: u8 = 255;
 
@@ -60,6 +60,18 @@ impl Mask {
     pub fn nothing(width: u32, height: u32) -> Self {
         let mut mask = Self::everything(width, height);
         mask.tiles.fill(Cover::Nothing);
+        mask
+    }
+
+    /// What is on a layer, as strongly as it is painted there.
+    pub fn painted(width: u32, height: u32, tiles: &Tiles) -> Self {
+        let mut mask = Self::nothing(width, height);
+        mask.tiles.par_iter_mut().enumerate().for_each(|(index, cover)| {
+            if let Some(tile) = tiles.get(index) {
+                let strong = tile.pixels().iter().map(|&pixel| pixel_parts(pixel)[3]);
+                *cover = Cover::new(strong.collect());
+            }
+        });
         mask
     }
 
@@ -137,6 +149,63 @@ impl Mask {
         })
     }
 
+    /// Everything that a round brush touches on its way along these places. The edge is soft by one
+    /// pixel.
+    pub fn swept(width: u32, height: u32, places: &[[f64; 2]], radius: f64) -> Self {
+        let radius = radius.max(0.5);
+        // Places that are closer together than anybody can see only cost time.
+        let mut path: Vec<[f64; 2]> = Vec::with_capacity(places.len());
+        for (i, &place) in places.iter().enumerate() {
+            let near = path
+                .last()
+                .is_some_and(|last| (place[0] - last[0]).hypot(place[1] - last[1]) < radius / 16.0);
+            if !near || i + 1 == places.len() {
+                path.push(place);
+            }
+        }
+        let Some(&end) = path.last() else { return Self::nothing(width, height) };
+        path.push(end);
+        let far = radius + 1.0;
+        let side = |low: f64, high: f64, most: u32| {
+            let [low, high] = [(low - far).floor(), (high + far).ceil()]
+                .map(|v| v.clamp(0.0, most.into()) as usize);
+            low..high
+        };
+        let pieces: Vec<_> = path
+            .windows(2)
+            .map(|two| {
+                let [from, to] = [two[0], two[1]];
+                let across = side(from[0].min(to[0]), from[0].max(to[0]), width);
+                let down = side(from[1].min(to[1]), from[1].max(to[1]), height);
+                (from, to, across, down)
+            })
+            .collect();
+        let first = pieces.iter().map(|piece| piece.3.start).min().unwrap_or(0);
+        let end = pieces.iter().map(|piece| piece.3.end).max().unwrap_or(0).max(first);
+        Self::from_rows(width, height, first..end, |y, row| {
+            let down = y as f64 + 0.5;
+            for (from, to, across, _) in pieces.iter().filter(|piece| piece.3.contains(&y)) {
+                let way = [to[0] - from[0], to[1] - from[1]];
+                let long = way[0] * way[0] + way[1] * way[1];
+                let up = down - from[1];
+                for (x, cover) in across.clone().zip(&mut row[across.clone()]) {
+                    if *cover == FULL {
+                        continue;
+                    }
+                    let aside = x as f64 + 0.5 - from[0];
+                    let part = if long > 0.0 {
+                        ((aside * way[0] + up * way[1]) / long).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let away = (aside - way[0] * part).hypot(up - way[1] * part);
+                    let here = ((radius + 0.5 - away).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    *cover = here.max(*cover);
+                }
+            }
+        })
+    }
+
     /// `cover` says for every pixel in these rows how much it belongs to the mask.
     pub(crate) fn from_covers(
         width: u32,
@@ -159,6 +228,10 @@ impl Mask {
 
     pub fn across(&self) -> usize {
         self.width.div_ceil(TILE)
+    }
+
+    pub(crate) fn size(&self) -> [usize; 2] {
+        [self.width, self.height]
     }
 
     /// Puts another tile there and returns the old one.
@@ -184,6 +257,12 @@ impl Mask {
 
     pub fn is_empty(&self) -> bool {
         self.bounds().is_none()
+    }
+
+    /// Whether a line around it can be seen. It is where half of a pixel is covered.
+    pub fn has_outline(&self) -> bool {
+        let half = |pixel: u8| if pixel > FULL / 2 { FULL } else { 0 };
+        !self.with(self, |pixel, _| half(pixel)).is_empty()
     }
 
     /// Left, top, right and bottom of what is covered. The last two are just outside.
@@ -323,6 +402,21 @@ mod tests {
     fn area(mask: &Mask) -> f64 {
         let pixels = (0..200).flat_map(|y| (0..300).map(move |x| (x, y)));
         pixels.map(|(x, y)| f64::from(mask.at(x, y)) / 255.0).sum()
+    }
+
+    #[test]
+    fn a_swept_mask_is_a_line_with_round_ends() {
+        let mask = Mask::swept(600, 400, &[[100.0, 200.0], [101.0, 200.0], [400.0, 200.0]], 50.0);
+        let inside = [[100, 200], [55, 200], [250, 155], [250, 245], [445, 200]];
+        assert!(inside.iter().all(|&[x, y]| mask.at(x, y) == 255));
+        // The corners of its box, and what is beside it.
+        let outside = [[60, 160], [440, 240], [250, 145], [250, 255], [40, 200]];
+        assert!(outside.iter().all(|&[x, y]| mask.at(x, y) == 0));
+        // A single touch is a circle, also where the drawing ends.
+        let dot = Mask::swept(600, 400, &[[0.0, 0.0]], 20.0);
+        assert!(dot.at(5, 5) == 255 && dot.at(18, 18) == 0);
+        assert!(Mask::swept(600, 400, &[], 20.0).is_empty());
+        assert!(Mask::swept(600, 400, &[[-500.0, -500.0]], 20.0).is_empty());
     }
 
     #[test]
