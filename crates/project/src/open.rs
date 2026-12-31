@@ -5,7 +5,7 @@ use std::fs::File;
 use std::path::Path;
 
 use brush::{Brush, Kind};
-use canvas::{Blend, Document, Tile, View, unpack};
+use canvas::{Blend, Document, Folder, Tile, View, unpack};
 use rayon::prelude::*;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -93,7 +93,11 @@ fn read_layers(file: &Connection, document: &mut Document, format: i32) -> Resul
         return Err(damaged("it has no layers"));
     }
     // The first kind of file knew nothing but names.
-    let more = if format < 2 { "" } else { ", shown, opacity, blend, locked" };
+    let more = match format {
+        ..2 => "",
+        2 => ", shown, opacity, blend, locked",
+        _ => ", shown, opacity, blend, locked, clipped, folder",
+    };
     let mut layers = file.prepare(&format!("SELECT id, name{more} FROM layers ORDER BY place"))?;
     let mut rows = layers.query([])?;
     while let Some(row) = rows.next()? {
@@ -108,10 +112,42 @@ fn read_layers(file: &Connection, document: &mut Document, format: i32) -> Resul
                 return Err(damaged("a layer is wrong"));
             }
         }
+        if format >= 3 {
+            info.clipped = row.get(6)?;
+            let folder = u32::try_from(row.get::<_, i64>(7)?);
+            info.folder = folder.map_err(|_| damaged("a layer is wrong"))?;
+        }
+    }
+    if format >= 3 {
+        read_folders(file, document)?;
     }
     let active = info::<i64>(file, "active_layer")?;
     let active = document.layers.iter().position(|layer| Some(i64::from(layer.info.id)) == active);
     document.active = active.unwrap_or(document.layers.len() - 1);
+    Ok(())
+}
+
+fn read_folders(file: &Connection, document: &mut Document) -> Result<(), OpenError> {
+    let mut folders = file.prepare("SELECT id, name, shown, opacity FROM folders ORDER BY id")?;
+    let mut rows = folders.query([])?;
+    let wrong = || damaged("a folder is wrong");
+    while let Some(row) = rows.next()? {
+        let id = u32::try_from(row.get::<_, i64>(0)?).ok().filter(|&id| id > 0);
+        let opacity = row.get::<_, f64>(3)? as f32;
+        if !(0.0..=1.0).contains(&opacity) || document.folders.len() as i64 >= MOST_LAYERS {
+            return Err(wrong());
+        }
+        let folder =
+            Folder { id: id.ok_or_else(wrong)?, name: row.get(1)?, shown: row.get(2)?, opacity };
+        document.folders.push(folder);
+    }
+    // The layers of each lie together, and each has some.
+    let runs = document.layers.chunk_by(|a, b| a.info.folder == b.info.folder);
+    let mut there: Vec<_> = runs.map(|run| run[0].info.folder).filter(|&id| id > 0).collect();
+    there.sort_unstable();
+    if !there.iter().eq(document.folders.iter().map(|folder| &folder.id)) {
+        return Err(wrong());
+    }
     Ok(())
 }
 
@@ -169,7 +205,9 @@ fn read_desk(file: &Connection, usual: Desk) -> Result<Desk, OpenError> {
         number("view_angle", -10.0, 10.0)?,
     );
     let view = match view {
-        (Some(x), Some(y), Some(zoom), Some(angle)) => Some(View { middle: [x, y], zoom, angle }),
+        (Some(x), Some(y), Some(zoom), Some(angle)) => {
+            Some(View { middle: [x, y], zoom, angle, mirrored: false })
+        }
         _ => None,
     };
     let size = number("brush_size", 0.1, 5000.0)?.map(|size| size as f32);
@@ -182,6 +220,7 @@ fn read_desk(file: &Connection, usual: Desk) -> Result<Desk, OpenError> {
         opacity: opacity.unwrap_or(usual.brush.opacity),
         color: color.unwrap_or(usual.brush.color),
         erases: false,
+        smudges: false,
         recipe: usual.brush.recipe,
     };
     let own = info::<i64>(file, "brush_own")?.unwrap_or_default() as u64;

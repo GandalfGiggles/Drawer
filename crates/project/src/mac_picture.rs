@@ -27,6 +27,7 @@ struct Rect {
 unsafe extern "C" {
     fn CFRelease(thing: Ref);
     fn CFEqual(one: Ref, other: Ref) -> u8;
+    fn CFDataCreate(allocator: Ref, bytes: *const u8, length: isize) -> Ref;
     fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFDataGetLength(data: Ref) -> isize;
     fn CFURLCreateFromFileSystemRepresentation(
@@ -69,6 +70,7 @@ unsafe extern "C" {
     static kCGImagePropertyPixelWidth: Ref;
     static kCGImagePropertyPixelHeight: Ref;
     fn CGImageSourceCreateWithURL(url: Ref, options: Ref) -> Ref;
+    fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
     fn CGImageSourceGetType(source: Ref) -> Ref;
     fn CGImageSourceGetPrimaryImageIndex(source: Ref) -> usize;
     fn CGImageSourceCopyPropertiesAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
@@ -115,6 +117,19 @@ impl Drop for Owned {
 pub fn read(path: &Path) -> Result<RgbaImage, OpenError> {
     // The system leaves things behind that go away with this.
     autoreleasepool(|_| open(path))
+}
+
+/// The same with what would be in the file.
+pub fn read_bytes(bytes: &[u8]) -> Result<RgbaImage, OpenError> {
+    autoreleasepool(|_| {
+        // SAFETY: the bytes are copied, and the length is theirs.
+        let data =
+            Owned::new(unsafe { CFDataCreate(null(), bytes.as_ptr(), bytes.len() as isize) });
+        let data = data.ok_or(OpenError::TooBig)?;
+        // SAFETY: data, and no options. The source keeps the data for as long as it needs it.
+        let source = Owned::new(unsafe { CGImageSourceCreateWithData(data.get(), null()) });
+        decode(&source.ok_or(OpenError::UnknownPicture)?)
+    })
 }
 
 fn open(path: &Path) -> Result<RgbaImage, OpenError> {
@@ -271,7 +286,7 @@ mod tests {
     use moxcms::ColorProfile;
 
     use super::*;
-    use crate::open_picture;
+    use crate::{open_picture, read_picture};
 
     struct Folder(PathBuf);
 
@@ -357,12 +372,17 @@ mod tests {
             // The name says something else. The content counts.
             let odd = path.with_extension("txt");
             std::fs::rename(&path, &odd).unwrap();
-            let document = open_picture(&odd).unwrap();
-            assert_eq!([document.width(), document.height()], [300, 170], "{kind}");
-            for (x, color) in [(5, [220, 30, 30, 255]), (290, [30, 30, 220, 255])] {
-                let seen = look(&document, x, 160);
-                assert!(seen.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 8), "{kind} {seen:?}");
+            // From the clipboard it comes without a file.
+            let bytes = std::fs::read(&odd).unwrap();
+            for document in [open_picture(&odd), read_picture(&bytes)].map(Result::unwrap) {
+                assert_eq!([document.width(), document.height()], [300, 170], "{kind}");
+                for (x, color) in [(5, [220, 30, 30, 255]), (290, [30, 30, 220, 255])] {
+                    let seen = look(&document, x, 160);
+                    let near = seen.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 8);
+                    assert!(near, "{kind} {seen:?}");
+                }
             }
+            assert!(read_picture(&bytes[..bytes.len() / 2]).is_err());
         }
     }
 

@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use canvas::{Document, LayerInfo, pack, preview};
+use canvas::{Document, Folder, LayerInfo, pack, preview};
 use rayon::prelude::*;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
 use crate::moved::Mark;
-use crate::{APPLICATION, Desk, FORMAT, SaveError};
+use crate::{APPLICATION, Desk, FORMAT, PLAIN_FORMAT, SaveError};
 
 /// The longest side of the small picture in the file.
 const PREVIEW_SIDE: u32 = 512;
@@ -38,6 +38,24 @@ const TABLES: &str = "
     );
     CREATE TABLE preview (png BLOB NOT NULL);
 ";
+
+/// What the newest kind of file has besides.
+const FOLDER_TABLES: &str = "
+    ALTER TABLE layers ADD COLUMN clipped INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE layers ADD COLUMN folder INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE folders (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        shown INTEGER NOT NULL,
+        opacity REAL NOT NULL
+    );
+";
+
+/// The oldest kind of file that has a place for everything in this drawing.
+fn format_for(document: &Document) -> i32 {
+    let clipped = document.layers.iter().any(|layer| layer.info.clipped);
+    if clipped || !document.folders.is_empty() { FORMAT } else { PLAIN_FORMAT }
+}
 
 /// What is in a file, so that the next save can leave out what is still the same.
 pub struct Saved {
@@ -226,7 +244,8 @@ fn write_part(
     file.pragma_update_and_check(None, "journal_mode", "OFF", |_| Ok(()))?;
     file.pragma_update(None, "synchronous", "FULL")?;
     file.pragma_update(None, "application_id", APPLICATION)?;
-    file.pragma_update(None, "user_version", FORMAT)?;
+    let format = format_for(document);
+    file.pragma_update(None, "user_version", format)?;
     let id = made_up();
     let size = [document.width(), document.height()];
     let (path, mark, stamps) = (path.to_owned(), Mark::NONE, HashMap::new());
@@ -235,6 +254,9 @@ fn write_part(
     file.pragma_update(None, "fullfsync", true)?;
     let changes = file.transaction()?;
     changes.execute_batch(TABLES)?;
+    if format == FORMAT {
+        changes.execute_batch(FOLDER_TABLES)?;
+    }
     let saved = write_changes(&changes, document, desk, &empty.path, &empty)?;
     changes.commit()?;
     file.close().map_err(|(_, problem)| problem)?;
@@ -263,9 +285,10 @@ fn update(
     if !same(&file) || last.size != [document.width(), document.height()] {
         return Ok(None);
     }
-    // An older kind of file has no place for some of what is there now.
+    // An older kind of file has no place for some of what is there now, and an older Drawer can't
+    // open a newer one, even if nothing in it is new any more.
     let format: i32 = file.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if format != FORMAT {
+    if format != format_for(document) {
         return Ok(None);
     }
     // Space that nothing needs any more. Writing everything again gets rid of it.
@@ -328,11 +351,23 @@ fn write_changes(
 
     file.execute("DELETE FROM layers", [])?;
     for (place, layer) in document.layers.iter().enumerate() {
-        let LayerInfo { id, name, shown, opacity, blend, locked } = &layer.info;
+        let LayerInfo { id, name, shown, opacity, blend, locked, clipped, folder } = &layer.info;
         file.execute(
-            "INSERT INTO layers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO layers (id, place, name, shown, opacity, blend, locked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, place as i64, name, shown, f64::from(*opacity), blend.name(), locked],
         )?;
+        if format_for(document) == FORMAT {
+            let more = "UPDATE layers SET clipped = ?2, folder = ?3 WHERE id = ?1";
+            file.execute(more, params![id, clipped, folder])?;
+        }
+    }
+    if format_for(document) == FORMAT {
+        file.execute("DELETE FROM folders", [])?;
+        for Folder { id, name, shown, opacity } in &document.folders {
+            let one = params![id, name, shown, f64::from(*opacity)];
+            file.execute("INSERT INTO folders VALUES (?1, ?2, ?3, ?4)", one)?;
+        }
     }
 
     // Not a count: two copies of a drawing that are each saved once more would count the same.
