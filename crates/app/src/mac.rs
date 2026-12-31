@@ -152,9 +152,16 @@ fn file_of(url: &NSURL) -> Option<PathBuf> {
 /// as long as it runs.
 pub fn repeat_held_letters() {
     let no = Retained::into_super(Retained::into_super(NSNumber::new_bool(false)));
-    let name = ns_string!("ApplePressAndHoldEnabled");
-    let defaults = NSDictionary::from_vec(&[name], vec![Retained::into_super(no)]);
-    // SAFETY: there are only a name and a number in it, and both may be there.
+    let yes = || Retained::into_super(Retained::into_super(NSNumber::new_bool(true)));
+    // The system puts these two into every menu that is called Edit.
+    let names = [
+        ns_string!("ApplePressAndHoldEnabled"),
+        ns_string!("NSDisabledDictationMenuItem"),
+        ns_string!("NSDisabledCharacterPaletteMenuItem"),
+    ];
+    let values = vec![no, yes(), yes()].into_iter().map(Retained::into_super).collect();
+    let defaults = NSDictionary::from_vec(&names, values);
+    // SAFETY: there are only names and numbers in it, and all may be there.
     unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
 }
 

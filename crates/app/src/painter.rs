@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use brush::{Brush, Stroke};
 use canvas::{
-    Adjust, Around, Change, Document, History, Patch, Piece, Placement, Tile, look_changes,
+    Adjust, Around, Change, Document, History, Load, Patch, Piece, Placement, Tile, look_changes,
 };
 use input::StrokePoint;
 use rayon::prelude::*;
@@ -17,7 +17,7 @@ use render::{Lifted, Part};
 use crate::cropping;
 use crate::edit::{Edit, can_paint};
 use crate::platform;
-use crate::shared::{Rung, Shared, Tool, lock};
+use crate::shared::{LineEnd, Rung, Shared, Tool, lock};
 use crate::studio::{Alarm, Message, Tell};
 
 /// Tiles that are made ready at a time after opening a drawing.
@@ -57,7 +57,9 @@ pub enum Job {
     Edit(Edit),
     /// Draws on this layer from now on.
     Activate(u32),
-    /// Takes up what is selected on the active layer, to move it.
+    /// These are meant together from now on.
+    Choose(Vec<u32>),
+    /// Takes up what is selected on the chosen layers, to move it.
     Lift,
     /// Puts it down there, or back to where it was.
     Land(Option<Placement>),
@@ -67,8 +69,8 @@ pub enum Job {
     Adjust(Option<Adjust>),
     /// Begins to crop: at the selection, if there is one.
     Crop,
-    /// The picture becomes a layer with this name.
-    Place(Box<Document>, String),
+    /// The picture becomes a layer, with this name and its middle at this place.
+    Place(Box<Document>, Option<String>, Option<[f64; 2]>),
     /// Another drawing.
     Start(Box<Document>),
     Copy(WithCopy),
@@ -105,6 +107,8 @@ pub fn start(
             waiting: Vec::new(),
             hand: None,
             series: None,
+            last_end: None,
+            ends: HashMap::new(),
             finished: 0,
         };
         painter.work(&jobs);
@@ -135,15 +139,26 @@ struct Painter {
     hand: Option<Instant>,
     /// What the last step was, if it can go on, and when.
     series: Option<((u8, u32), Instant)>,
+    /// Where the last line ended, now and in each state of the drawing that was there.
+    last_end: Option<LineEnd>,
+    ends: HashMap<u64, Option<LineEnd>>,
     finished: u64,
 }
 
 /// Something that is moved. The drawing itself does not change until it lands.
 struct Floating {
-    piece: Piece,
+    load: Load,
+    /// The layers around it, if it is from several.
+    around: Option<Around>,
     first_tile: [usize; 2],
     /// How the tiles look that it was taken from.
     rest: HashMap<usize, Option<Arc<Tile>>>,
+}
+
+impl Floating {
+    fn piece(&self) -> &Piece {
+        self.load.piece()
+    }
 }
 
 impl Painter {
@@ -201,7 +216,14 @@ impl Painter {
                     stroke.add(point);
                     self.hand = Some(at);
                 }
+                // A line that was refused leaves the end of the one before.
+                if self.stroke.is_some() {
+                    let size = [self.document.width(), self.document.height()];
+                    self.last_end = last.map(|point| ([point.x, point.y].map(f64::from), size));
+                }
                 self.finish();
+                // Also a line that changed nothing is where the hand was.
+                self.ends.insert(self.history.state(), self.last_end);
                 self.publish();
             }
             Job::Pick(place) => {
@@ -222,15 +244,22 @@ impl Painter {
                 self.finish();
                 if let Some(place) = self.document.place_of(id) {
                     self.document.active = place;
+                    self.document.also.clear();
                     self.around = Around::new(&self.document);
                 }
                 self.show_status();
             }
-            Job::Lift => self.lift(Piece::lift),
-            Job::LiftColors => self.lift(Piece::lift_in_place),
-            Job::Land(placement) => self.land(|piece, document| {
+            Job::Choose(ids) => {
+                self.finish();
+                self.document.choose(&ids);
+                self.around = Around::new(&self.document);
+                self.show_status();
+            }
+            Job::Lift => self.lift(Load::lift),
+            Job::LiftColors => self.lift(Load::lift_in_place),
+            Job::Land(placement) => self.land(|load, document| {
                 if let Some(placement) = placement {
-                    piece.land(document, placement);
+                    load.land(document, placement);
                 }
             }),
             Job::Adjust(adjust) => self.land(|_, document| {
@@ -247,14 +276,16 @@ impl Painter {
                     self.shared.bell.ring(Rung::Once);
                 }
             }
-            Job::Place(picture, name) => self.step(None, |document| {
-                document.place(&picture, name);
+            Job::Place(picture, name, middle) => self.step(None, false, |document| {
+                document.place(&picture, name, middle);
                 Ok(())
             }),
             Job::Start(document) => {
                 (self.stroke, self.floating, self.series) = (None, None, None);
                 self.document = *document;
                 self.history = History::default();
+                self.last_end = None;
+                self.ends.clear();
                 self.around = Around::new(&self.document);
                 self.show_all(None);
                 self.publish();
@@ -303,18 +334,25 @@ impl Painter {
         let before = self.document.clone();
         what(self);
         self.series = None;
-        self.show_changes(&before);
+        self.show_changes(&before, true);
         self.publish();
     }
 
     fn edit(&mut self, edit: Edit) {
-        self.step(edit.series(), |document| edit.run(document));
+        if matches!(edit, Edit::Turn(_)) {
+            // The last line ends somewhere else now.
+            self.last_end = None;
+        }
+        // Half of it turned would look strange.
+        let whole = matches!(edit, Edit::Turn(_));
+        self.step(edit.series(), whole, |document| edit.run(document));
     }
 
-    /// Does something that can be undone.
+    /// Does something that can be undone. `whole`: it is only seen when all of it is ready.
     fn step(
         &mut self,
         series: Option<(u8, u32)>,
+        whole: bool,
         what: impl FnOnce(&mut Document) -> Result<(), &'static str> + Send,
     ) {
         self.finish();
@@ -334,18 +372,23 @@ impl Painter {
             }
             self.series = series.map(|series| (series, now));
         }
-        self.show_changes(&before);
+        self.show_changes(&before, whole);
         self.publish();
     }
 
-    fn show_changes(&mut self, before: &Document) {
+    fn show_changes(&mut self, before: &Document, whole: bool) {
         self.around = Around::new(&self.document);
         let size = [self.document.width(), self.document.height()];
         if size == [before.width(), before.height()] {
             let changed = look_changes(before, &self.document);
             self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
+            if whole {
+                // The old picture stays until the new one is complete.
+                let mut fresh = lock(&self.shared.fresh);
+                fresh.floats = Some(self.floating.is_some());
+                fresh.more = !self.waiting.is_empty();
+            }
         } else {
-            // The old picture stays until the new one is complete.
             self.show_all(Some(false));
             let mut show = lock(&self.shared.show);
             (show.size, show.fitted) = (size, true);
@@ -383,36 +426,46 @@ impl Painter {
 
     // Something that is moved
 
-    fn lift(&mut self, how: fn(&Document) -> Option<Piece>) {
+    fn lift(&mut self, how: fn(&Document) -> Option<Load>) {
         self.finish();
         if self.floating.is_some() {
             return;
         }
         let document = &self.document;
-        let piece = can_paint(document).and_then(|()| {
-            let piece = self.workers.install(|| how(document));
-            piece.ok_or("There is nothing on this layer, or not in the selection")
+        let load = can_paint(document).and_then(|()| {
+            let load = self.workers.install(|| how(document));
+            load.ok_or("There is nothing on this layer, or not in the selection")
         });
-        let piece = match piece {
-            Ok(piece) => piece,
+        let load = match load {
+            Ok(load) => load,
             Err(problem) => {
                 lock(&self.shared.settings).tool = Tool::Draw;
                 return self.shared.note(problem);
             }
         };
-        let bounds = piece.bounds();
+        let bounds = load.piece().bounds();
         let tile = canvas::TILE;
         let first_tile = [bounds[0] / tile, bounds[1] / tile];
         let size = [0, 1].map(|i| ((bounds[i + 2].div_ceil(tile) - first_tile[i]) * tile) as u32);
-        let above = self.tiles_above();
+        let rest = load.piece().rest().iter().cloned().collect();
+        let around = load.without().map(Around::new);
+        self.floating = Some(Floating { load, around, first_tile, rest });
+        let above = self.tiles_that(true);
+        let clips = self.tiles_that(false);
+        let Some(floating) = &self.floating else { return };
+        let piece = floating.piece();
         let changed: BTreeSet<_> =
             piece.rest().iter().map(|(i, _)| *i).chain(above.clone()).collect();
         self.waiting.extend(changed.into_iter().map(|index| (Part::Drawing, index)));
-        for part in [Part::Gone, Part::Add] {
-            self.waiting.extend(above.iter().map(|&index| (part, index)));
+        for (parts, tiles) in
+            [([Part::Gone, Part::Add], &above), ([Part::ClipGone, Part::ClipAdd], &clips)]
+        {
+            for part in parts {
+                self.waiting.extend(tiles.iter().map(|&index| (part, index)));
+            }
         }
         self.waiting.extend(piece.tiles().filled().map(|(index, _)| (Part::Piece, index)));
-        let info = &self.document.active_layer().info;
+        let info = &floating.load.without().unwrap_or(&self.document).active_layer().info;
         lock(&self.shared.show).lifted = Some(Lifted {
             bounds,
             first_tile,
@@ -421,45 +474,63 @@ impl Painter {
             blend: info.blend,
         });
         let mut fresh = lock(&self.shared.fresh);
-        fresh.lift = Some(Some((size, !above.is_empty())));
+        fresh.lift = Some(Some((size, [!above.is_empty(), !clips.is_empty()])));
         fresh.more = true;
         drop(fresh);
-        let rest = piece.rest().iter().cloned().collect();
-        self.floating = Some(Floating { piece, first_tile, rest });
         while self.show_waiting() {}
         self.shared.refresh_panels();
     }
 
-    /// Where something is on the layers above the active one.
-    fn tiles_above(&self) -> Vec<usize> {
-        let layers = &self.document.layers;
+    /// What the picture is made of: the drawing, or if something from several layers is moved, the
+    /// drawing without them.
+    fn shown(&self) -> (&Document, &Around) {
+        let floating = self.floating.as_ref();
+        let without = floating.and_then(|f| f.load.without().zip(f.around.as_ref()));
+        without.unwrap_or((&self.document, &self.around))
+    }
+
+    /// Where something is on the layers above the active one, or on those clipped to it.
+    fn tiles_that(&self, are_above: bool) -> Vec<usize> {
+        let (document, around) = self.shown();
+        let layers = &document.layers;
+        // What it is clipped to goes over everything, and what a folder weakens too.
+        let folder = document.folder(document.active_layer().info.folder);
+        let all_are = document.group_of(document.active).start != document.active
+            || folder.is_some_and(|folder| folder.opacity < 1.0);
         let seen = |index: usize| {
-            let above = layers[self.document.active + 1..].iter();
-            above.filter(|layer| layer.info.shown).any(|layer| layer.tiles.get(index).is_some())
+            let above = layers[document.active + 1..].iter();
+            all_are
+                || above
+                    .filter(|layer| layer.info.shown)
+                    .any(|layer| layer.tiles.get(index).is_some())
         };
         let all = (0..layers[0].tiles.len()).into_par_iter();
         self.workers.install(|| {
-            all.filter(|&i| seen(i) && self.around.above(&self.document, i).is_some()).collect()
+            let there = |i: usize| match are_above {
+                true => around.above(document, i).is_some(),
+                false => around.clip(document, i).is_some(),
+            };
+            all.filter(|&i| seen(i) && there(i)).collect()
         })
     }
 
-    fn land(&mut self, how: impl FnOnce(&Piece, &mut Document) + Send) {
+    fn land(&mut self, how: impl FnOnce(&Load, &mut Document) + Send) {
         lock(&self.shared.show).lifted = None;
         if let Some(floating) = self.floating.take() {
             let before = self.document.clone();
-            self.workers.install(|| how(&floating.piece, &mut self.document));
+            self.workers.install(|| how(&floating.load, &mut self.document));
             if let Some(change) = Change::between(&before, &self.document) {
                 self.workers.install(|| self.history.push(change));
                 self.series = None;
             }
             self.waiting.retain(|(part, _)| *part == Part::Drawing);
             // Until now the layers above were not in the picture.
-            let old = floating.rest.into_keys().chain(self.tiles_above());
+            let old = floating.rest.into_keys().chain(self.tiles_that(true));
             self.waiting.extend(old.map(|index| (Part::Drawing, index)));
             let mut fresh = lock(&self.shared.fresh);
             (fresh.lift, fresh.floats, fresh.more) = (Some(None), Some(false), true);
             drop(fresh);
-            self.show_changes(&before);
+            self.show_changes(&before, false);
         }
         self.publish();
     }
@@ -483,20 +554,26 @@ impl Painter {
     }
 
     fn look(&self, part: Part, index: usize) -> Patch {
-        let own = self.document.active_layer().tiles.get(index);
+        let (document, around) = self.shown();
+        let own = document.active_layer().tiles.get(index);
         let Some(floating) = &self.floating else {
             let pixels = own.map(|tile| tile.pixels());
-            return self.around.patch(&self.document, index, pixels, false, true);
+            return around.patch(document, index, pixels, false, true);
         };
-        let above = || self.around.above(&self.document, index);
+        let above = || around.above(document, index);
+        let clip = || around.clip(document, index);
         let patch = match part {
-            Part::Piece => floating.piece.tiles().get(index).map(|tile| Patch::new(tile.pixels())),
+            Part::Piece => {
+                floating.piece().tiles().get(index).map(|tile| Patch::new(tile.pixels()))
+            }
             Part::Add => above().map(|above| Patch::flat(&above.add)),
             Part::Gone => above().map(|above| Patch::flat(&above.gone)),
+            Part::ClipAdd => clip().map(|clip| Patch::flat(&clip.add)),
+            Part::ClipGone => clip().map(|clip| Patch::flat(&clip.gone)),
             Part::Drawing => {
                 let rest = floating.rest.get(&index).map_or(own, |rest| rest.as_ref());
                 let pixels = rest.map(|tile| tile.pixels());
-                Some(self.around.patch(&self.document, index, pixels, false, false))
+                Some(around.patch(document, index, pixels, false, false))
             }
         };
         patch.unwrap_or_else(Patch::empty)
@@ -528,6 +605,8 @@ impl Painter {
     /// After each job that can change the drawing: tells the others what can be done now.
     fn publish(&mut self) {
         self.finished += 1;
+        // Undo also takes back where the last line ended.
+        self.last_end = *self.ends.entry(self.history.state()).or_insert(self.last_end);
         self.show_status();
         (self.tell)(Message::Changed);
     }
@@ -536,8 +615,11 @@ impl Painter {
         let document = &self.document;
         let mut status = lock(&self.shared.status);
         status.layers = document.layers.iter().map(|layer| layer.info.clone()).collect();
+        status.folders.clone_from(&document.folders);
         status.active_layer = document.active_layer().info.id;
+        status.chosen = document.chosen_ids();
         status.has_selection = document.selection.is_some();
+        status.last_end = self.last_end;
         status.can_undo = self.history.can_undo();
         status.can_redo = self.history.can_redo();
         status.state = self.history.state();

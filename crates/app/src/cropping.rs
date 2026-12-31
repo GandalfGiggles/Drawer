@@ -40,7 +40,7 @@ pub fn grip(
     place: [f64; 2],
     scale: f64,
 ) -> Grip {
-    match placing::grip(&as_lifted(frame), view, window, place, scale) {
+    match placing::grip(&as_lifted(frame), view, window, place, scale, false) {
         // There is nowhere to move it to, so this makes a new one.
         Grip::Whole if frame == everything(size) => Grip::Outside,
         grip => grip,
@@ -61,7 +61,7 @@ pub fn moved(old: Frame, grip: Grip, from: [f64; 2], to: [f64; 2], size: [u32; 2
             }
             Grip::Handle(handle) if handle[i] < 0.0 => (low + way, high),
             Grip::Handle(handle) if handle[i] > 0.0 => (low, high + way),
-            Grip::Handle(_) => (low, high),
+            Grip::Handle(_) | Grip::Point(_) => (low, high),
             Grip::Outside => (from[i], to[i]),
         };
         // It can be pulled over its other side, but there is always a pixel in it.

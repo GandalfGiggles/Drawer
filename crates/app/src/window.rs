@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use project::{EXTENSION, PICTURES};
+use project::{EXTENSION, ExportAs, PICTURES};
 use render::Screen;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -245,7 +245,22 @@ impl Open {
             scrolling: Scrolling::default(),
         };
         open.on_screen();
+        #[cfg(target_os = "macos")]
+        open.add_menus();
         Ok(open)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn add_menus(&self) {
+        let (shared, proxy) = (Arc::clone(self.crew.shared()), self.proxy.clone());
+        platform::add_menus(
+            move || {
+                let edge = lock(&shared.settings).edge;
+                let keys = lock(&shared.keys).clone();
+                (lock(&shared.status).for_menus(edge), keys)
+            },
+            move |action| drop(proxy.send_event(Message::Chosen(action))),
+        );
     }
 
     fn appear(&mut self) {
@@ -302,6 +317,9 @@ impl Open {
             }
             #[cfg(not(target_os = "macos"))]
             WindowEvent::CursorLeft { .. } => self.crew.studio.mouse(None, at),
+            // The panels show the brushes then, but not in the middle of a line.
+            WindowEvent::MouseInput { button: MouseButton::Right, .. }
+                if !self.crew.studio.is_busy() => {}
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => Button::Left,
@@ -478,6 +496,10 @@ impl Open {
             (show.typing, show.covered)
         };
         let command = keys::command(self.modifiers);
+        if down && self.crew.studio.takes_key(&key_of(event, command), self.modifiers, event.repeat)
+        {
+            return true;
+        }
         let mut used = false;
         // Letting go always counts.
         if !down || !(typing || covered || command) {
@@ -495,13 +517,27 @@ impl Open {
         let tool = lock(&self.crew.shared().settings).tool;
         // Otherwise these keys belong to questions and fields. A picture that was loading can
         // arrive under a question, and the question still comes first.
-        let ends = |action: &Action| matches!(action, Action::PutDown | Action::PutBack);
-        let action = keys::action(&key_of(event, command), code, self.modifiers)
-            .filter(|action| down && (!ends(action) || tool.has_end() && !covered));
+        let only_shows = self.crew.studio.only_shows();
+        let fits = |action: &Action| match action {
+            Action::PutBack if only_shows => !covered,
+            Action::PutDown | Action::PutBack => {
+                (tool.has_end() || self.crew.studio.has_corners()) && !covered
+            }
+            Action::Alone => !covered,
+            Action::Nudge(_) => tool == Tool::Move && !covered,
+            _ => true,
+        };
+        let action = lock(&self.crew.shared().keys)
+            .action(&key_of(event, command), code, self.modifiers)
+            .filter(|action| down && fits(action));
         if let Some(action) = action {
-            use Action::{Bigger, Redo, Smaller, Undo, ZoomIn, ZoomOut};
-            let repeats = matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut);
-            if !(typing && keys::for_field(&action, command)) {
+            use Action::{Bigger, Nudge, Redo, Smaller, Undo, ZoomIn, ZoomOut};
+            let repeats =
+                matches!(action, Undo | Redo | Bigger | Smaller | ZoomIn | ZoomOut | Nudge(_));
+            // The text of a question can be copied too. An open menu is no question.
+            let asked = lock(&self.crew.shared().status).question.is_some();
+            let text = typing || asked && action == Action::Copy;
+            if !(text && keys::for_field(&action, command)) {
                 if repeats || !event.repeat {
                     self.crew.studio.act(action);
                 }
@@ -518,7 +554,7 @@ impl Open {
             Message::FirstPicture => self.appear(),
             // A window of the system that asks for a file is answered first.
             #[cfg(target_os = "macos")]
-            Message::Quit if self.crew.studio.is_choosing() => {}
+            Message::Quit | Message::Chosen(_) if self.crew.studio.is_choosing() => {}
             Message::Panels { output, actions } => {
                 self.input.handle_platform_output(&self.window, *output);
                 for action in actions {
@@ -554,7 +590,7 @@ impl Open {
             match wish {
                 Wish::Close => self.closing = true,
                 Wish::AskWhereToSave { name } => self.ask_where_to_save(name),
-                Wish::AskWhereToExport { name } => self.ask_where_to_export(name),
+                Wish::AskWhereToExport { name, how } => self.ask_where_to_export(name, how),
                 Wish::AskWhatToOpen => {
                     let endings = [&[EXTENSION], PICTURES].concat();
                     self.ask_for_file("Drawings and pictures", &endings, Message::OpenFrom);
@@ -562,6 +598,7 @@ impl Open {
                 Wish::AskWhatToPlace => {
                     self.ask_for_file("Pictures", PICTURES, Message::PlaceFrom);
                 }
+                Wish::AskForTip => self.ask_for_file("Pictures", PICTURES, Message::TipFrom),
             }
         }
         if self.closing {
@@ -591,9 +628,11 @@ impl Open {
         self.wait_for(answer, Message::SaveTo);
     }
 
-    fn ask_where_to_export(&mut self, name: String) {
-        let dialog = self.dialog("PNG picture", &["png"]);
-        let answer = dialog.set_file_name(format!("{name}.png")).save_file();
+    fn ask_where_to_export(&mut self, name: String, how: ExportAs) {
+        let kind = if how == ExportAs::Small { "JPEG picture" } else { "PNG picture" };
+        let endings = how.endings();
+        let dialog = self.dialog(kind, endings);
+        let answer = dialog.set_file_name(format!("{name}.{}", endings[0])).save_file();
         self.wait_for(answer, Message::ExportTo);
     }
 

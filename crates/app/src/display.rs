@@ -5,9 +5,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use canvas::Recolor;
-use render::{Effort, FrameMeter, FrameRate, Lifted, Lines, Look, News, Pace, Ring, Screen};
+use render::{
+    Effort, FrameMeter, FrameRate, Lifted, Lines, Look, MarkShape, News, Pace, PanelPicture,
+    PointerMark, Ring, Screen, Thumbnail,
+};
 
-use crate::shared::{Rung, Shared, Tool, lock};
+use crate::shared::{Middle, Rung, Settings, Shared, Show, Tool, lock};
 use crate::speed_test::SpeedTest;
 use crate::studio::{Alarm, Message, Tell};
 use crate::{cropping, placing, platform};
@@ -72,6 +75,112 @@ struct Display {
     floats: bool,
 }
 
+/// The ring as big as the brush, and what is in its middle, if Drawer has to draw that.
+fn crosshair(show: &Show, settings: &Settings, radius: f64) -> (Option<Ring>, Option<PointerMark>) {
+    let line = show.scale.max(1.0);
+    let place = show
+        .pointer
+        .filter(|&place| {
+            show.over_canvas(place) && matches!(settings.tool, Tool::Draw | Tool::Paint)
+        })
+        .filter(|_| !(show.moving || show.picking || settings.picking));
+    let Some(place) = place else { return (None, None) };
+    let mut chosen = settings.crosshair;
+    if settings.tool == Tool::Paint {
+        // How far it selects has to be seen always.
+        (chosen.ring, chosen.middle) = (true, Middle::Cross);
+    }
+    let ring = (chosen.ring && radius > 2.0 * line).then(|| Ring {
+        middle: place.map(|v| v as f32),
+        radius: radius as f32,
+        line: line as f32,
+    });
+    // A ring that is bigger than the window can't say where the hand is.
+    let [wide, high] = show.window();
+    let lost = ring.is_none() || radius > wide.min(high) / 2.0;
+    let size = f64::from(chosen.size) * show.scale;
+    let dot = (MarkShape::Dot, (size / 3.0).max(2.0 * line));
+    let (shape, size) = match chosen.middle {
+        Middle::Cross => return (ring, None),
+        Middle::Nothing if !lost => return (ring, None),
+        Middle::Dot | Middle::Nothing => dot,
+        Middle::OpenCross => (MarkShape::OpenCross, size),
+        Middle::DottedCross => (MarkShape::DottedCross, size),
+        Middle::ThinCross => (MarkShape::ThinCross, size),
+        Middle::Slanted => (MarkShape::Slanted, size),
+        Middle::Circle => (MarkShape::Circle, size),
+        Middle::Square => (MarkShape::Square, size),
+        Middle::Arrow => (MarkShape::Arrow, size),
+    };
+    // Its lines fill whole pixels, or they would be gray and twice as wide.
+    let thick = line.round();
+    let half = if thick % 2.0 == 1.0 { 0.5 } else { 0.0 };
+    let middle = place.map(|v| ((v - half).round() + half) as f32);
+    let mark = PointerMark { shape, middle, size: size as f32, line: thick as f32 };
+    (ring, Some(mark))
+}
+
+/// The line around what a round brush touches on its way.
+fn swept(places: &[[f64; 2]], radius: f64) -> Vec<[f64; 2]> {
+    let mut path: Vec<[f64; 2]> = Vec::with_capacity(places.len());
+    for &place in places {
+        let away = |last: &[f64; 2]| (place[0] - last[0]).hypot(place[1] - last[1]);
+        if path.last().is_none_or(|last| away(last) > radius / 6.0) {
+            path.push(place);
+        }
+    }
+    let to = |from: [f64; 2], to: [f64; 2]| (to[1] - from[1]).atan2(to[0] - from[0]);
+    let at = |[x, y]: [f64; 2], angle: f64| {
+        let (sin, cos) = angle.sin_cos();
+        [x + radius * cos, y + radius * sin]
+    };
+    // There on one side, around the end, and back on the other side.
+    let mut around = Vec::new();
+    for back in [false, true] {
+        for two in path.windows(2) {
+            let angle = to(two[0], two[1]) + std::f64::consts::FRAC_PI_2;
+            around.extend([at(two[0], angle), at(two[1], angle)]);
+        }
+        let angle = match path[..] {
+            [.., before, last] => to(before, last),
+            _ if back => std::f64::consts::PI,
+            _ => 0.0,
+        };
+        let steps = (0..=16).map(|i| std::f64::consts::PI * (0.5 - f64::from(i) / 16.0));
+        around.extend(steps.map(|turn| at(path[path.len() - 1], angle + turn)));
+        path.reverse();
+    }
+    around
+}
+
+/// The whole drawing in this part of the window, with a frame around what the window shows of it.
+fn thumbnail(show: &Show, look: &Look, hole: [f64; 4], gray: bool) -> Option<Thumbnail> {
+    let window = show.window();
+    let side = |i: usize, value: f64| value.clamp(0.0, window[i % 2]).round() as u32;
+    let [left, top, right, bottom] = [0, 1, 2, 3].map(|i| side(i, hole[i]));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let view = crate::motion::fit(show.size, hole, window, look.view.mirrored);
+    let corners = |[left, top, right, bottom]: [f64; 4]| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]]
+    };
+    let [wide, high] = show.size.map(f64::from);
+    let mut lines = Lines { width: show.scale.max(1.0) as f32, ..Default::default() };
+    let seen = |place| {
+        let [x, y] = look.view.to_window(place, window);
+        let [left, top, right, bottom] = show.region;
+        (left..=right).contains(&x) && (top..=bottom).contains(&y)
+    };
+    if !corners([0.0, 0.0, wide, high]).into_iter().all(seen) {
+        let place = |place| view.to_window(look.view.to_canvas(place, window), window);
+        let frame = corners(show.region).map(|corner| place(corner).map(|v| v as f32));
+        lines.loops.push(frame.to_vec());
+    }
+    let look = Look { view, ring: None, mark: None, gray, ..*look };
+    Some(Thumbnail { look, lines, part: [left, top, right - left, bottom - top] })
+}
+
 impl Display {
     fn work(mut self) -> Screen {
         let mut first = true;
@@ -126,8 +235,8 @@ impl Display {
             let (look, lines) = self.look(begun);
             let (news, hand, brush, left) = self.news();
             owed = left;
-            let picture = Arc::clone(&lock(&self.shared.panels).picture);
-            self.screen.finish(frame, news, &look, &lines, &picture);
+            let (picture, thumbnail) = self.panels(&look);
+            self.screen.finish(frame, news, &look, &lines, thumbnail.as_ref(), &picture);
             #[cfg(test)]
             if let Some(sender) = lock(&self.shared.show).copy.take()
                 && let Some(colors) = self.screen.look()
@@ -173,8 +282,8 @@ impl Display {
             let (look, lines) = self.look(Instant::now());
             let (news, _, _, more) = self.news();
             left = more;
-            let picture = Arc::clone(&lock(&self.shared.panels).picture);
-            self.screen.finish(frame, news, &look, &lines, &picture);
+            let (picture, thumbnail) = self.panels(&look);
+            self.screen.finish(frame, news, &look, &lines, thumbnail.as_ref(), &picture);
         }
         self.screen.wait();
     }
@@ -228,28 +337,25 @@ impl Display {
         let moved = show.motion.is_moving();
         show.motion.advance(now, window);
         let view = show.motion.view();
-        let radius = f64::from(settings.brush.size) / 2.0 * view.zoom;
+        let paints = settings.tool == Tool::Paint;
+        let size = if paints { settings.select_size } else { settings.brush.size };
+        let radius = f64::from(size) / 2.0 * view.zoom;
         let line = show.scale.max(1.0);
-        let ring = show
-            .pointer
-            .filter(|&place| show.over_canvas(place) && radius > 2.0 * line)
-            .filter(|_| settings.tool == Tool::Draw)
-            .filter(|_| !(show.moving || show.picking || settings.picking))
-            .map(|place| Ring {
-                middle: place.map(|v| v as f32),
-                radius: radius as f32,
-                line: line as f32,
-            });
+        let (ring, mark) = crosshair(&show, &settings, radius);
         self.lifted = show.lifted.or(self.lifted);
         let lifted = self.lifted.filter(|_| self.floats);
         if show.lifted.is_some() {
             self.recolor = (settings.tool == Tool::Adjust).then(|| settings.adjust.recolor());
         }
         let (recolor, crop) = (self.recolor, show.crop);
-        let look = Look { view, paper: show.paper, ring, lifted, recolor, crop };
+        let gray = settings.gray;
+        let look = Look { view, paper: show.paper, ring, mark, lifted, recolor, crop, gray };
         let on_screen = |place: [f64; 2]| view.to_window(place, window).map(|v| v as f32);
         let mut lines = Lines { width: line as f32, ..Default::default() };
-        if show.outline.len() > 1 {
+        if paints && !show.outline.is_empty() {
+            let places = swept(&show.outline, f64::from(size) / 2.0);
+            lines.loops.push(places.into_iter().map(on_screen).collect());
+        } else if show.outline.len() > 1 {
             lines.loops.push(show.outline.iter().copied().map(on_screen).collect());
         }
         if let Some(frame) = crop {
@@ -258,8 +364,19 @@ impl Display {
         }
         if let Some(lifted) = show.lifted.as_ref().filter(|_| recolor.is_none()) {
             let placement = lifted.placement.settled(lifted.bounds);
-            lines.loops.push(placement.corners(lifted.bounds).map(on_screen).to_vec());
-            lines.handles = placing::handles(lifted).map(|(_, place)| on_screen(place)).to_vec();
+            let (edge, between) = placing::outline(&Lifted { placement, ..*lifted });
+            let all = |places: Vec<[f64; 2]>| places.into_iter().map(on_screen).collect();
+            lines.loops.push(if placement.bend.is_none() {
+                placement.corners(lifted.bounds).map(on_screen).to_vec()
+            } else {
+                all(edge)
+            });
+            if settings.warp {
+                lines.open = between.into_iter().map(all).collect();
+                lines.handles = placing::points(lifted).map(on_screen).to_vec();
+            } else {
+                lines.handles = placing::handles(lifted).map(|(_, p)| on_screen(p)).to_vec();
+            }
         }
         drop(show);
         if moved {
@@ -267,6 +384,18 @@ impl Display {
             self.shared.refresh_panels();
         }
         (look, lines)
+    }
+
+    /// The panels, and what is seen in the hole that they leave for the thumbnail.
+    fn panels(&self, look: &Look) -> (Arc<PanelPicture>, Option<Thumbnail>) {
+        let (picture, hole) = {
+            let panels = lock(&self.shared.panels);
+            (Arc::clone(&panels.picture), panels.thumbnail)
+        };
+        let gray = lock(&self.shared.settings).thumbnail_gray;
+        let show = lock(&self.shared.show);
+        let thumbnail = hole.and_then(|hole| thumbnail(&show, look, hole, gray));
+        (picture, thumbnail)
     }
 
     /// New pixels, when the hand made them, how long the brush needed, and whether there are

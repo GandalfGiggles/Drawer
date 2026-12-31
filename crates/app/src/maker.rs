@@ -9,8 +9,9 @@ use egui::{
 };
 use input::StrokePoint;
 
+use crate::icons;
 use crate::shared::Settings;
-use crate::shelf::OwnBrush;
+use crate::shelf::{self, OwnBrush};
 use crate::studio::Action;
 
 const WIDE: f32 = 256.0;
@@ -25,12 +26,42 @@ pub struct Maker {
     pad: Option<Pad>,
     /// This one is deleted with the next click.
     sure: Option<u64>,
+    /// A folder that gets another name.
+    renaming: Option<Renaming>,
+    /// Something was put into this folder, so it opens.
+    opens: Option<String>,
+}
+
+struct Renaming {
+    /// The brush that is chosen meanwhile.
+    id: u64,
+    old: String,
+    new: String,
+    /// The field has not been there yet.
+    begins: bool,
+}
+
+impl Renaming {
+    fn new(id: u64, folder: String) -> Self {
+        Self { id, new: folder.clone(), old: folder, begins: true }
+    }
 }
 
 impl Maker {
     /// The panel is closed. The next time, deleting begins with the question again.
-    pub fn close(&mut self) {
+    pub fn close(&mut self, actions: &mut Vec<Action>) {
         self.sure = None;
+        self.end_renaming(actions);
+    }
+
+    /// What was written becomes the name of the folder.
+    fn end_renaming(&mut self, actions: &mut Vec<Action>) {
+        if let Some(Renaming { old, new, .. }) = self.renaming.take()
+            && !new.trim().is_empty()
+            && new.trim() != old
+        {
+            actions.push(Action::RenameFolder(old, new));
+        }
     }
 }
 
@@ -54,25 +85,49 @@ pub fn show(
 ) {
     ui.set_width(WIDE);
     ui.horizontal(|ui| {
-        ui.strong("My brushes");
         if ui.button("New brush").clicked() {
             actions.push(Action::NewBrush);
         }
-        if ui.button("Close").clicked() {
-            settings.maker = false;
+        let help = "Choose any picture as a brush. What is dark in it paints, in the color that \
+                    you have. If it is see-through around the shape, or dark around it, only the \
+                    shape paints.";
+        if ui.button("Brush from a picture").on_hover_text(help).clicked() {
+            actions.push(Action::BrushFromPicture);
         }
     });
     ui.separator();
     let own = (settings.brush.kind == Kind::Own).then_some(settings.own);
-    egui::ScrollArea::vertical().id_salt("shelf").max_height(130.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("shelf").max_height(180.0).show(ui, |ui| {
         ui.set_width(WIDE);
-        for brush in shelf {
-            let name = if brush.name.trim().is_empty() { "(no name)" } else { &brush.name };
-            if ui.selectable_label(own == Some(brush.id), name).clicked() {
-                actions.push(Action::ChooseOwn(brush.id));
+        let mut some = |ui: &mut Ui, folder: &str| {
+            for brush in shelf.iter().filter(|brush| brush.folder == folder) {
+                let name = if brush.name.trim().is_empty() { "(no name)" } else { &brush.name };
+                let picture =
+                    Brush { kind: Kind::Own, recipe: brush.recipe, ..Brush::ink(1.0, [0; 3]) };
+                let row = ui.horizontal(|ui| {
+                    let look = icons::chosen(own == Some(brush.id));
+                    let picture = icons::brush_button(ui, look, picture, name, "");
+                    picture.clicked() | ui.selectable_label(look.chosen, name).clicked()
+                });
+                if row.inner {
+                    actions.push(Action::ChooseOwn(brush.id));
+                }
             }
+        };
+        for folder in shelf::folders(shelf) {
+            let inside = || shelf.iter().filter(|brush| brush.folder == folder);
+            let opens = maker.opens.take_if(|opens| *opens == folder).map(|_| true);
+            egui::CollapsingHeader::new(format!("{folder} ({})", inside().count()))
+                .id_salt(("folder", &folder))
+                .default_open(inside().any(|brush| own == Some(brush.id)))
+                .open(opens)
+                .show(ui, |ui| some(ui, &folder));
         }
+        some(ui, "");
     });
+    if maker.renaming.as_ref().is_some_and(|renaming| own != Some(renaming.id)) {
+        maker.end_renaming(actions);
+    }
     let Some(brush) = shelf.iter().find(|brush| own == Some(brush.id)) else {
         ui.label(if shelf.is_empty() { "You have none yet." } else { "Choose one to change it." });
         return;
@@ -103,11 +158,74 @@ pub fn show(
             maker.sure = None;
         }
     });
+    folder(ui, maker, actions, shelf, brush);
     preview(ui, maker, settings.brush);
     egui::ScrollArea::vertical().id_salt("recipe").show(ui, |ui| {
         ui.set_width(WIDE);
         recipe(ui, &mut settings.brush.recipe, &mut maker.pad, brush.id);
     });
+}
+
+/// Where the brush lies.
+fn folder(
+    ui: &mut Ui,
+    maker: &mut Maker,
+    actions: &mut Vec<Action>,
+    shelf: &[OwnBrush],
+    brush: &OwnBrush,
+) {
+    ui.horizontal(|ui| {
+        let none = "No folder";
+        let now = if brush.folder.is_empty() { none } else { &brush.folder };
+        let mut goes = None;
+        egui::ComboBox::from_id_salt("folder").width(100.0).truncate().selected_text(now).show_ui(
+            ui,
+            |ui| {
+                for name in std::iter::once(String::new()).chain(shelf::folders(shelf)) {
+                    let text = if name.is_empty() { none } else { &name };
+                    if ui.selectable_label(name == brush.folder, text).clicked() {
+                        goes = Some(name);
+                    }
+                }
+                ui.separator();
+                if ui.button("New folder").clicked() {
+                    let name = shelf::free_folder(shelf);
+                    maker.renaming = Some(Renaming::new(brush.id, name.clone()));
+                    goes = Some(name);
+                }
+            },
+        );
+        if let Some(name) = goes.filter(|name| *name != brush.folder) {
+            maker.opens = Some(name.clone());
+            actions.push(Action::PutBrush(brush.id, name));
+        }
+        if !brush.folder.is_empty() {
+            if ui.button("Rename").on_hover_text("Another name for the folder").clicked() {
+                maker.renaming = Some(Renaming::new(brush.id, brush.folder.clone()));
+            }
+            let help = "The folder goes, its brushes stay";
+            if ui.button("Take apart").on_hover_text(help).clicked() {
+                maker.renaming = None;
+                actions.push(Action::RenameFolder(brush.folder.clone(), String::new()));
+            }
+        }
+    });
+    let Some(renaming) = &mut maker.renaming else { return };
+    let field = egui::TextEdit::singleline(&mut renaming.new).hint_text("Name of the folder");
+    let mut field = field.char_limit(60).desired_width(WIDE - 8.0).show(ui);
+    if std::mem::take(&mut renaming.begins) {
+        // The first letter replaces the old name.
+        field.response.request_focus();
+        let all = egui::text::CCursorRange::select_all_str(&renaming.new);
+        field.state.cursor.set_char_range(Some(all));
+        field.state.store(ui.ctx(), field.response.id);
+    } else if field.response.lost_focus() {
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            maker.renaming = None;
+        } else {
+            maker.end_renaming(actions);
+        }
+    }
 }
 
 fn recipe(ui: &mut Ui, recipe: &mut Recipe, pad: &mut Option<Pad>, id: u64) {
@@ -189,7 +307,7 @@ fn preview(ui: &mut Ui, maker: &mut Maker, brush: Brush) {
         *recipe == brush.recipe && *there == size
     };
     if maker.preview.as_ref().filter(same).is_none() {
-        let image = draw_line(brush.recipe, size);
+        let image = draw_line(Kind::Own, brush.recipe, 0.36, size);
         let picture = ui.load_texture("brush preview", image, TextureOptions::LINEAR);
         maker.preview = Some((brush.recipe, size, picture));
     }
@@ -199,7 +317,8 @@ fn preview(ui: &mut Ui, maker: &mut Maker, brush: Brush) {
 }
 
 /// A bent line that gets stronger, white on nothing.
-fn draw_line(recipe: Recipe, [width, height]: [u32; 2]) -> ColorImage {
+/// `share` is how much of the height the line fills.
+pub fn draw_line(kind: Kind, recipe: Recipe, share: f32, [width, height]: [u32; 2]) -> ColorImage {
     static ALONE: OnceLock<rayon::ThreadPool> = OnceLock::new();
     // Drawing must not have to share its threads with this.
     let alone = ALONE.get_or_init(|| {
@@ -207,7 +326,7 @@ fn draw_line(recipe: Recipe, [width, height]: [u32; 2]) -> ColorImage {
     });
     let mut document = Document::new(width, height).expect("a possible size");
     let (wide, high) = (width as f32, height as f32);
-    let brush = Brush { kind: Kind::Own, recipe, ..Brush::ink(high * 0.36, [235; 3]) };
+    let brush = Brush { kind, recipe, ..Brush::ink(high * share, [235; 3]) };
     let point = |i: u32| {
         let t = i as f32 / 60.0;
         let y = high * (0.5 + 5.0 * t * (t - 0.5) * (t - 1.0));
@@ -314,7 +433,7 @@ mod tests {
 
     #[test]
     fn the_preview_shows_the_line() {
-        let image = draw_line(Recipe::NEW, [256, 84]);
+        let image = draw_line(Kind::Own, Recipe::NEW, 0.36, [256, 84]);
         assert_eq!(image.resolution(), [256, 84]);
         let there = |x: usize| (0..84).filter(|y| image.pixels()[y * 256 + x].a() > 127).count();
         // From thin to thick.

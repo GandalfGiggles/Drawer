@@ -1,21 +1,29 @@
 // No black console window behind the finished app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod clipboard;
+mod colors;
 mod crew;
 mod cropping;
 mod demo;
 mod display;
+mod docks;
 mod edit;
 mod files;
 mod headless;
 mod home;
+mod icons;
 mod keys;
 mod layers;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 mod mac_letters;
+#[cfg(target_os = "macos")]
+mod mac_menus;
 mod maker;
+mod menus;
 mod motion;
 mod options;
 mod painter;
@@ -28,7 +36,9 @@ mod remember;
 mod robot;
 mod shared;
 mod shelf;
+mod shortcuts;
 mod speed_test;
+mod stamp;
 mod studio;
 mod window;
 

@@ -20,6 +20,9 @@ pub struct OwnBrush {
     /// Stays the same when the name changes. Never 0.
     pub id: u64,
     pub name: String,
+    /// In which folder of the panel it is. Empty: in none. A folder is there as long as a brush
+    /// is in it.
+    pub folder: String,
     pub recipe: Recipe,
     pub size: f32,
     pub opacity: f32,
@@ -30,7 +33,7 @@ impl OwnBrush {
         let mut ids = std::iter::repeat_with(|| RandomState::new().build_hasher().finish());
         let free = |id: &u64| *id != 0 && shelf.iter().all(|brush| brush.id != *id);
         let id = ids.find(free).expect("there are more numbers than brushes");
-        Self { id, name, recipe, size, opacity }
+        Self { id, name, folder: String::new(), recipe, size, opacity }
     }
 
     fn write(&self) -> String {
@@ -44,8 +47,11 @@ impl OwnBrush {
             Grain::Fine => "fine",
             Grain::Rough => "rough",
         };
-        let name = self.name.replace(['\r', '\n'], " ");
+        let [name, folder] = [&self.name, &self.folder].map(|text| text.replace(['\r', '\n'], " "));
         let mut text = format!("name = {name}\nshape = {shape}\npaper = {grain}\n");
+        if !folder.is_empty() {
+            let _ = writeln!(text, "folder = {folder}");
+        }
         for (name, value) in [
             ("size", self.size),
             ("opacity", self.opacity),
@@ -75,6 +81,7 @@ impl OwnBrush {
     /// `None`, if it is not a brush. What is missing in one is as in a new brush.
     fn read(id: u64, text: &str) -> Option<Self> {
         let (mut name, mut tip, mut drawn) = (None, None, false);
+        let mut folder = String::new();
         let (mut recipe, mut size, mut opacity) = (Recipe::NEW, 30.0, 1.0);
         for (what, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let value = value.trim();
@@ -82,6 +89,10 @@ impl OwnBrush {
             let place = match what.trim() {
                 "name" => {
                     name = Some(value.to_owned());
+                    continue;
+                }
+                "folder" => {
+                    folder = value.to_owned();
                     continue;
                 }
                 "shape" => {
@@ -119,6 +130,7 @@ impl OwnBrush {
         Some(Self {
             id,
             name: name?,
+            folder,
             recipe: recipe.checked(),
             size: size.clamp(SMALLEST_BRUSH, BIGGEST_BRUSH),
             opacity: opacity.clamp(0.01, 1.0),
@@ -172,6 +184,36 @@ pub fn delete(folder: &Path, id: u64) -> std::io::Result<()> {
     }
 }
 
+/// The folders in the order of the alphabet.
+pub fn folders(shelf: &[OwnBrush]) -> Vec<String> {
+    let all = shelf.iter().map(|brush| &brush.folder).filter(|folder| !folder.is_empty());
+    let mut folders: Vec<_> = all.cloned().collect();
+    folders.sort_by_key(|folder| (folder.to_lowercase(), folder.clone()));
+    folders.dedup();
+    folders
+}
+
+/// "Folder 1", or the next number that is free.
+pub fn free_folder(shelf: &[OwnBrush]) -> String {
+    let there = folders(shelf);
+    let mut names = (1u32..).map(|number| format!("Folder {number}"));
+    names.find(|name| !there.contains(name)).expect("some number is free")
+}
+
+/// Gives a folder another name. Without a name, its brushes are in no folder any more. Two
+/// folders never become one by that: `false` if there is another one with this name.
+pub fn rename_folder(shelf: &mut [OwnBrush], old: &str, new: &str) -> bool {
+    let new = new.trim();
+    let same = |folder: &String| folder != old && folder.to_lowercase() == new.to_lowercase();
+    if old.is_empty() || folders(shelf).iter().any(same) {
+        return false;
+    }
+    for brush in shelf.iter_mut().filter(|brush| brush.folder == old) {
+        new.clone_into(&mut brush.folder);
+    }
+    true
+}
+
 /// "Brush 1", or the next number that is free.
 pub fn free_name(shelf: &[OwnBrush]) -> String {
     let mut names = (1u32..).map(|number| format!("Brush {number}"));
@@ -196,11 +238,19 @@ mod tests {
             OwnBrush {
                 id: 7,
                 name: "A = \u{e4} leaf".into(),
+                folder: "Trees = \u{e4}".into(),
                 recipe: leaf,
                 size: 12.5,
                 opacity: 0.3,
             },
-            OwnBrush { id: u64::MAX, name: String::new(), recipe: round, size: 1.0, opacity: 1.0 },
+            OwnBrush {
+                id: u64::MAX,
+                name: String::new(),
+                folder: String::new(),
+                recipe: round,
+                size: 1.0,
+                opacity: 1.0,
+            },
         ]
     }
 
@@ -230,6 +280,38 @@ mod tests {
         let odd = odd.unwrap();
         assert_eq!((odd.recipe.shape, odd.size), (Shape::Round, 30.0));
         assert!(odd.recipe.flow > 0.0 && odd.recipe.spacing > 0.0);
+    }
+
+    #[test]
+    fn folders_have_an_order_and_never_melt_together() {
+        let mut shelf = Vec::new();
+        for folder in ["skin", "", "Hair", "skin", "Folder 1"] {
+            let mut brush = OwnBrush::new(&shelf, String::new(), Recipe::NEW, 1.0, 1.0);
+            brush.folder = folder.into();
+            shelf.push(brush);
+        }
+        let of_each = |shelf: &[OwnBrush]| -> Vec<String> {
+            shelf.iter().map(|brush| brush.folder.clone()).collect()
+        };
+        assert_eq!(folders(&shelf), ["Folder 1", "Hair", "skin"]);
+        assert_eq!(free_folder(&shelf), "Folder 2");
+        // On the way from "skin" to "Hairs" nobody wants to stop at "hair".
+        assert!(!rename_folder(&mut shelf, "skin", "hair "));
+        assert!(!rename_folder(&mut shelf, "", "Loose"));
+        assert_eq!(of_each(&shelf), ["skin", "", "Hair", "skin", "Folder 1"]);
+        // But a small letter can become a big one.
+        assert!(rename_folder(&mut shelf, "skin", " Skin "));
+        assert_eq!(of_each(&shelf), ["Skin", "", "Hair", "Skin", "Folder 1"]);
+        assert!(rename_folder(&mut shelf, "Skin", " "));
+        assert_eq!(of_each(&shelf), ["", "", "Hair", "", "Folder 1"]);
+    }
+
+    #[test]
+    fn brushes_from_before_the_folders_are_in_none() {
+        let old = OwnBrush::read(1, "name = x\nsize = 3\n").unwrap();
+        assert_eq!(old.folder, "");
+        // And what is in none is written as before.
+        assert!(!old.write().contains("folder"));
     }
 
     #[test]

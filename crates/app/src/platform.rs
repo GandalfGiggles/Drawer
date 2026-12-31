@@ -12,11 +12,15 @@ use winit::event_loop::{EventLoop, EventLoopBuilder};
 use winit::window::{Window, WindowAttributes};
 
 #[cfg(target_os = "macos")]
-use crate::mac;
-#[cfg(target_os = "macos")]
 pub use crate::mac::{Scrolling, bring_forward, note_recent, remember_place, with_command};
 #[cfg(target_os = "macos")]
+use crate::shortcuts::Shortcuts;
+#[cfg(target_os = "macos")]
+use crate::studio::Action;
+#[cfg(target_os = "macos")]
 use crate::studio::Message;
+#[cfg(target_os = "macos")]
+use crate::{mac, mac_menus, menus};
 
 /// What drawing tablets say, as soon as it arrives from the system.
 #[derive(Clone, Default)]
@@ -153,6 +157,16 @@ fn builder<T: 'static>(tablet: &Tablet) -> EventLoopBuilder<T> {
         });
     }
     builder
+}
+
+/// The menus of the program in the bar of the system. `look` says what they show, and `choose`
+/// hears what is chosen.
+#[cfg(target_os = "macos")]
+pub fn add_menus(
+    look: impl Fn() -> (menus::Now, Shortcuts) + 'static,
+    choose: impl Fn(Action) + 'static,
+) {
+    mac_menus::add(look, choose);
 }
 
 /// Before the window is used.

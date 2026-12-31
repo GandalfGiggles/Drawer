@@ -12,6 +12,7 @@ use crate::panel_thread::{self, PanelEvent};
 use crate::remember::{self, FILE};
 use crate::shared::{Rung, Shared, lock};
 use crate::shelf;
+use crate::shortcuts::Shortcuts;
 use crate::speed_test::SpeedTest;
 use crate::studio::{Message, Studio, Tell};
 use crate::{display, robot};
@@ -56,6 +57,7 @@ impl Crew {
             let file = options.recovery.as_ref().map(|folder| folder.with_file_name(FILE));
             if let Some(text) = file.and_then(|file| std::fs::read_to_string(file).ok()) {
                 remember::read(&text, &mut settings);
+                *lock(&shared.keys) = Shortcuts::read(&text);
             }
             if options.frame_rate != FrameRate::MatchScreen {
                 settings.frame_rate = options.frame_rate;

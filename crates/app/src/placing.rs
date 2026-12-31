@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 
-use canvas::{Placement, View};
+use canvas::{Bend, Placement, View};
 use render::Lifted;
 
 /// How far from a handle the pointer may be, in points.
@@ -16,6 +16,8 @@ pub enum Grip {
     Whole,
     /// Which side it is, from left and top to right and bottom: -1, 0 or 1.
     Handle([f64; 2]),
+    /// One of the points that bend it.
+    Point(usize),
     Outside,
 }
 
@@ -44,22 +46,67 @@ pub fn handles(lifted: &Lifted) -> [([f64; 2], [f64; 2]); 8] {
     HANDLES.map(|handle| (handle, lifted.placement.put(bounds, at_home(bounds, handle))))
 }
 
-/// `place` is in the window. `scale` is how many of its pixels a point has.
-pub fn grip(lifted: &Lifted, view: &View, window: [f64; 2], place: [f64; 2], scale: f64) -> Grip {
+/// The places of the points that bend it.
+pub fn points(lifted: &Lifted) -> [[f64; 2]; 16] {
+    std::array::from_fn(|i| lifted.placement.put_bent(lifted.bounds, Bend::home(i)))
+}
+
+/// Its edge as it is now, and the lines through the points between.
+pub fn outline(lifted: &Lifted) -> (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>) {
+    const SMOOTH: usize = 24;
+    let put = |place| lifted.placement.put_bent(lifted.bounds, place);
+    let along = |i: usize| i as f64 / SMOOTH as f64;
+    let sides: [fn(f64) -> [f64; 2]; 4] =
+        [|t| [t, 0.0], |t| [1.0, t], |t| [1.0 - t, 1.0], |t| [0.0, 1.0 - t]];
+    let edge = sides.iter().flat_map(|side| (0..SMOOTH).map(move |i| put(side(along(i)))));
+    let between = [1.0 / 3.0, 2.0 / 3.0].into_iter().flat_map(|at| {
+        let across = (0..=SMOOTH).map(|i| put([along(i), at])).collect();
+        [across, (0..=SMOOTH).map(|i| put([at, along(i)])).collect()]
+    });
+    (edge.collect(), between.collect())
+}
+
+/// `place` is in the window. `scale` is how many of its pixels a point has. `warp`: the points can
+/// be taken, not the handles.
+pub fn grip(
+    lifted: &Lifted,
+    view: &View,
+    window: [f64; 2],
+    place: [f64; 2],
+    scale: f64,
+    warp: bool,
+) -> Grip {
     let away = |there: [f64; 2]| {
         let there = view.to_window(there, window);
         (there[0] - place[0]).hypot(there[1] - place[1])
     };
+    if warp {
+        let near = points(lifted).map(away).into_iter().enumerate();
+        if let Some((point, _)) =
+            near.min_by(|a, b| a.1.total_cmp(&b.1)).filter(|p| p.1 < NEAR * scale)
+        {
+            return Grip::Point(point);
+        }
+    }
     let near = handles(lifted).map(|(handle, there)| (handle, away(there)));
     let nearest = near.into_iter().min_by(|a, b| a.1.total_cmp(&b.1));
     let inside = {
         let [left, top, right, bottom] = lifted.bounds.map(|side| side as f64);
         let [x, y] = lifted.placement.back(lifted.bounds, view.to_canvas(place, window));
-        (left..right).contains(&x) && (top..bottom).contains(&y)
+        let bend = &lifted.placement.bend;
+        if bend.is_none() {
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        } else {
+            let place = [(x - left) / (right - left), (y - top) / (bottom - top)];
+            let found = bend.back().at(place.map(|v| v as f32));
+            found.is_some_and(|(from, _)| from.iter().all(|at| (0.0..1.0).contains(at)))
+        }
     };
     match nearest {
         // Something tiny can still be moved: its middle is no handle.
-        Some((handle, away)) if away < NEAR * scale && !(inside && away > small(&near)) => {
+        Some((handle, away))
+            if !warp && away < NEAR * scale && !(inside && away > small(&near)) =>
+        {
             Grip::Handle(handle)
         }
         _ if inside => Grip::Whole,
@@ -82,6 +129,15 @@ pub fn moved(lifted: &Lifted, grip: Grip, from: [f64; 2], to: [f64; 2], even: bo
         Grip::Whole => {
             let middle = [old.middle[0] + way[0], old.middle[1] + way[1]];
             Placement { middle, ..old }
+        }
+        Grip::Point(point) => {
+            let bounds = lifted.bounds;
+            let [from, to] = [from, to].map(|place| old.back(bounds, place));
+            let mut bend = old.bend;
+            for i in 0..2 {
+                bend.0[point][i] += (to[i] - from[i]) / (bounds[i + 2] - bounds[i]) as f64;
+            }
+            Placement { bend, ..old }
         }
         Grip::Outside => {
             let direction =
@@ -126,6 +182,21 @@ pub fn moved(lifted: &Lifted, grip: Grip, from: [f64; 2], to: [f64; 2], even: bo
     }
 }
 
+/// Moved by whole pixels of the drawing. `by` says how many, and to which side as it is seen.
+pub fn nudged(old: Placement, view: &View, window: [f64; 2], by: [i32; 2]) -> Placement {
+    // Turned a little, it still goes straight along the pixels. At half a quarter both ways are as
+    // near. Which one it is must not be up to rounding, or Right and Down could go the same way.
+    let quarter = PI / 2.0;
+    let view = View { angle: (view.angle / quarter).round() * quarter, ..*view };
+    let [from, to] = [[0; 2], by].map(|place| view.to_canvas(place.map(f64::from), window));
+    let way = [to[0] - from[0], to[1] - from[1]];
+    let i = usize::from(way[1].abs() > way[0].abs());
+    let far = f64::from(by[0].abs().max(by[1].abs()));
+    let mut middle = old.middle;
+    middle[i] += far.copysign(way[i]);
+    Placement { middle, ..old }
+}
+
 #[cfg(test)]
 mod tests {
     use canvas::Blend;
@@ -146,9 +217,9 @@ mod tests {
 
     #[test]
     fn every_part_can_be_taken() {
-        let view = View { middle: [200.0, 230.0], zoom: 2.0, angle: 0.3 };
+        let view = View { middle: [200.0, 230.0], zoom: 2.0, angle: 0.3, mirrored: false };
         let lifted = lifted(0.5);
-        let take = |place| grip(&lifted, &view, WINDOW, view.to_window(place, WINDOW), 1.0);
+        let take = |place| grip(&lifted, &view, WINDOW, view.to_window(place, WINDOW), 1.0, false);
         for (handle, place) in handles(&lifted) {
             assert_eq!(take(place), Grip::Handle(handle));
         }
@@ -156,7 +227,28 @@ mod tests {
         assert_eq!(take([200.0, 500.0]), Grip::Outside);
         // Seen from far away it is only a few pixels.
         let view = View { zoom: 0.05, ..view };
-        assert_eq!(grip(&lifted, &view, WINDOW, [500.0, 400.0], 1.0), Grip::Whole);
+        assert_eq!(grip(&lifted, &view, WINDOW, [500.0, 400.0], 1.0, false), Grip::Whole);
+    }
+
+    #[test]
+    fn points_go_with_the_hand() {
+        let view = View { middle: [200.0, 230.0], zoom: 2.0, angle: 0.3, mirrored: false };
+        let mut lifted = lifted(0.5);
+        lifted.placement.scale = [1.5, -1.0];
+        for point in 0..16 {
+            let from = points(&lifted)[point];
+            let there = view.to_window(from, WINDOW);
+            assert_eq!(grip(&lifted, &view, WINDOW, there, 1.0, true), Grip::Point(point));
+            let to = [from[0] + 11.0, from[1] - 7.0];
+            lifted.placement = moved(&lifted, Grip::Point(point), from, to, true);
+            assert!(close(points(&lifted)[point], to));
+        }
+        // All were moved by the same, so nothing is bent.
+        let middle = lifted.placement.put_bent(lifted.bounds, [0.5, 0.5]);
+        assert!(close(middle, [211.0, 223.0]));
+        let inside = view.to_window([middle[0] + 5.0, middle[1]], WINDOW);
+        assert_eq!(grip(&lifted, &view, WINDOW, inside, 1.0, true), Grip::Whole);
+        assert_eq!(grip(&lifted, &view, WINDOW, [0.0, 0.0], 1.0, true), Grip::Outside);
     }
 
     #[test]
@@ -180,6 +272,47 @@ mod tests {
                     if corner && even {
                         assert!((placement.scale[0] - placement.scale[1]).abs() < 1e-9);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_move_it_to_the_side_that_is_seen() {
+        let old =
+            Placement { middle: [10.5, 20.5], scale: [1.0, 2.0], angle: 0.4, bend: Bend::NONE };
+        for (angle, mirrored, way) in [
+            (0.0, false, [3.0, 0.0]),
+            (0.0, true, [-3.0, 0.0]),
+            (0.3, false, [3.0, 0.0]),
+            (PI / 2.0, false, [0.0, -3.0]),
+            (PI / 2.0, true, [0.0, -3.0]),
+            (PI, false, [-3.0, 0.0]),
+        ] {
+            let view = View { middle: [200.0, 230.0], zoom: 0.37, angle, mirrored };
+            let new = nudged(old, &view, WINDOW, [3, 0]);
+            let middle = [old.middle[0] + way[0], old.middle[1] + way[1]];
+            assert_eq!(new, Placement { middle, ..old }, "{angle} {mirrored}");
+            // On the screen it really goes to the right.
+            let [from, to] = [old, new].map(|piece| view.to_window(piece.middle, WINDOW));
+            assert!(to[0] - from[0] > (to[1] - from[1]).abs());
+        }
+    }
+
+    #[test]
+    fn at_half_a_quarter_right_and_down_still_go_two_ways() {
+        let old = Placement { middle: [10.5, 20.5], ..lifted(0.0).placement };
+        for steps in [3, 9, 15, 21] {
+            // The wheel turns the view step by step, and the sum is never exact.
+            let angle = (0..steps).fold(0.0, |angle, _| angle + TURN);
+            for middle in [[200.0, 230.0], [640.5, 400.0], [850.0, 600.0], [33.0, 1.5]] {
+                for mirrored in [false, true] {
+                    let view = View { middle, zoom: 0.37, angle, mirrored };
+                    let [right, down] = [[1, 0], [0, 1]].map(|by| {
+                        let new = nudged(old, &view, WINDOW, by).middle;
+                        [0, 1].map(|i| new[i] != old.middle[i])
+                    });
+                    assert_ne!(right, down, "{steps} {middle:?} {mirrored}");
                 }
             }
         }

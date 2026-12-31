@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use render::PanelPicture;
 
+use crate::colors::Colors;
 use crate::maker::Maker;
 use crate::panels::{self, Facts};
 use crate::shared::{Rung, Shared, Tool, lock};
@@ -57,10 +58,10 @@ fn work(
     mut input: egui::RawInput,
 ) {
     let begun = Instant::now();
-    let mut maker = Maker::default();
+    let mut memory = (Maker::default(), Colors::default());
     loop {
         let now = Instant::now();
-        let repaint = run(shared, tell, context, &mut maker, input.take(), begun);
+        let repaint = run(shared, tell, context, &mut memory, input.take(), begun);
         input.time = None;
         // Until something happens, or it is time to go on with an animation.
         let event = match now.checked_add(repaint) {
@@ -90,7 +91,7 @@ fn run(
     shared: &Shared,
     tell: &Tell,
     context: &egui::Context,
-    maker: &mut Maker,
+    (maker, colors): &mut (Maker, Colors),
     mut input: egui::RawInput,
     begun: Instant,
 ) -> Duration {
@@ -98,7 +99,7 @@ fn run(
     let before = *lock(&shared.settings);
     let (facts, draws) = {
         let status = lock(&shared.status).clone();
-        let shelf = lock(&shared.shelf).clone();
+        let (shelf, keys) = (lock(&shared.shelf).clone(), lock(&shared.keys).clone());
         let show = lock(&shared.show);
         let over = show.pointer.is_some_and(|place| show.over_canvas(place));
         let draws = input.events.iter().any(|event| match event {
@@ -107,7 +108,7 @@ fn run(
             }
             _ => false,
         });
-        (Facts::new(status, &show, shelf, over), draws)
+        (Facts::new(status, &show, shelf, keys, over), draws)
     };
     if draws {
         // Whoever draws doesn't write any more, and the next key is for the drawing. egui sees
@@ -117,10 +118,11 @@ fn run(
     let mut settings = before;
     let mut actions = Vec::new();
     let mut free = egui::Rect::NOTHING;
+    let (mut thumbnail, mut over) = (None, Vec::new());
     let output = context.run_ui(input, |ui| {
         settings = before;
         actions.clear();
-        panels::show(ui, &mut settings, maker, &mut actions, &facts);
+        (thumbnail, over) = panels::show(ui, &mut settings, maker, colors, &mut actions, &facts);
         free = ui.available_rect_before_wrap();
     });
 
@@ -141,12 +143,46 @@ fn run(
         }
         now.maker ^= settings.maker != before.maker;
         now.layers ^= settings.layers != before.layers;
+        now.colors ^= settings.colors != before.colors;
         if settings.alike != before.alike {
             now.alike = settings.alike;
+        }
+        if settings.edge != before.edge {
+            now.edge = settings.edge;
+        }
+        if settings.picker != before.picker {
+            now.picker = settings.picker;
+        }
+        if settings.color_sliders != before.color_sliders {
+            now.color_sliders = settings.color_sliders;
+        }
+        now.color_mixes ^= settings.color_mixes != before.color_mixes;
+        if settings.select_size != before.select_size {
+            now.select_size = settings.select_size;
         }
         if settings.adjust != before.adjust && now.tool == Tool::Adjust {
             now.adjust = settings.adjust;
         }
+        if settings.crosshair.middle != before.crosshair.middle {
+            now.crosshair.middle = settings.crosshair.middle;
+        }
+        if settings.crosshair.size != before.crosshair.size {
+            now.crosshair.size = settings.crosshair.size;
+        }
+        now.thumbnail ^= settings.thumbnail != before.thumbnail;
+        now.thumbnail_gray ^= settings.thumbnail_gray != before.thumbnail_gray;
+        if settings.thumbnail_place != before.thumbnail_place {
+            now.thumbnail_place = settings.thumbnail_place;
+        }
+        for i in 0..3 {
+            if settings.spots[i] != before.spots[i] {
+                now.spots[i] = settings.spots[i];
+            }
+            if settings.widths[i] != before.widths[i] {
+                now.widths[i] = settings.widths[i];
+            }
+        }
+        now.crosshair.ring ^= settings.crosshair.ring != before.crosshair.ring;
         if settings.frame_rate != before.frame_rate {
             now.frame_rate = settings.frame_rate;
         }
@@ -163,8 +199,9 @@ fn run(
         show.covered = egui::Popup::is_any_open(context) || facts.status.question.is_some();
         show.typing = context.text_edit_focused();
         show.scale = f64::from(pixels_per_point);
-        let region = [free.left(), free.top(), free.right(), free.bottom()]
-            .map(|side| f64::from(side * pixels_per_point));
+        show.thumbnail = thumbnail;
+        show.over = over.into_iter().map(|at| panels::sides(at, pixels_per_point)).collect();
+        let region = panels::sides(free, pixels_per_point);
         if show.region != region && free.is_positive() {
             show.region = region;
             show.refit();
@@ -174,6 +211,7 @@ fn run(
     {
         let mut news = lock(&shared.panels);
         news.picture = Arc::new(PanelPicture { shapes, pixels_per_point });
+        news.thumbnail = thumbnail.map(|thumbnail| thumbnail.hole);
         news.textures.push(output.textures_delta);
     }
     shared.bell.ring(Rung::Once);
