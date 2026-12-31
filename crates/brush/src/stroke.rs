@@ -12,6 +12,7 @@ use crate::build_up::{cover_softly, cover_with_bristles, cover_with_pencil};
 use crate::ink::{Part, cover_with_ink, put_on_paint, put_over, take_away};
 use crate::line::{Line, Mark};
 use crate::own::{Recipe, cover_with_own};
+use crate::smudge::{Paper, Smudge, Touch};
 use crate::texture::{bristles, fine_paper, rough_paper};
 
 /// How far the edge between two marks may be from a perfect line, in pixels.
@@ -64,13 +65,16 @@ pub struct Brush {
     pub color: [u8; 3],
     /// Takes paint away instead of leaving some.
     pub erases: bool,
+    /// Pulls along what is there already, instead of leaving some paint. The opacity says how far.
+    pub smudges: bool,
     /// Only counts for `Kind::Own`.
     pub recipe: Recipe,
 }
 
 impl Brush {
     pub const fn ink(size: f32, color: [u8; 3]) -> Self {
-        Self { kind: Kind::Ink, size, opacity: 1.0, color, erases: false, recipe: Recipe::NEW }
+        let recipe = Recipe::NEW;
+        Self { kind: Kind::Ink, size, opacity: 1.0, color, erases: false, smudges: false, recipe }
     }
 
     /// `number` counts the marks of a stroke.
@@ -94,6 +98,9 @@ impl Brush {
 
     /// How far it is to the next mark.
     fn spacing(&self, mark: &Mark) -> f32 {
+        if self.smudges {
+            return (mark.radius * 0.12).max(1.0);
+        }
         match self.kind {
             // As far as possible while the edge still looks like one line.
             Kind::Ink => (8.0 * mark.radius * EDGE_ERROR).sqrt().max(0.5),
@@ -147,6 +154,8 @@ pub struct Stroke {
     /// Not drawn yet.
     marks: Vec<Mark>,
     tiles: HashMap<usize, Under>,
+    /// Only for a brush that smudges.
+    smudge: Option<Smudge>,
 }
 
 impl Stroke {
@@ -154,7 +163,9 @@ impl Stroke {
         let (mut marks, mut count) = (Vec::new(), 0);
         let line = Line::new(first, &mut tip(brush, &mut marks, &mut count));
         let layer = document.active_layer().info.id;
-        Self { layer, brush, line, count, marks, tiles: HashMap::new() }
+        let widest = brush.mark(&StrokePoint { pressure: 1.0, ..first }, 0);
+        let smudge = brush.smudges.then(|| Smudge::new(brush.reach(&widest)));
+        Self { layer, brush, line, count, marks, tiles: HashMap::new(), smudge }
     }
 
     pub fn add(&mut self, point: StrokePoint) {
@@ -172,6 +183,9 @@ impl Stroke {
         let marks = std::mem::take(&mut self.marks);
         if marks.is_empty() {
             return Vec::new();
+        }
+        if self.smudge.is_some() {
+            return self.smudge(&marks, document, around);
         }
         let size = [document.width() as usize, document.height() as usize];
         let selection = document.selection.clone();
@@ -224,6 +238,70 @@ impl Stroke {
         for mut under in work {
             tiles.set(under.index, under.now.take());
             self.tiles.insert(under.index, under);
+        }
+        patches
+    }
+
+    fn smudge(
+        &mut self,
+        marks: &[Mark],
+        document: &mut Document,
+        around: &Around,
+    ) -> Vec<(usize, Patch)> {
+        let Some(smudge) = &mut self.smudge else { return Vec::new() };
+        let size = [document.width() as usize, document.height() as usize];
+        let selection = document.selection.clone();
+        let layer = document.layer(self.layer).expect("the layer is still there");
+        let paper = Paper { tiles: &layer.tiles, size, locked: layer.info.locked };
+        let (brush, tiles) = (self.brush, &layer.tiles);
+        let touches: Vec<_> = marks
+            .iter()
+            .map(|mark| {
+                let reach = brush.reach(mark);
+                let mut places = Vec::new();
+                for row in tiles_under(mark.y, reach, tiles.down()) {
+                    for column in tiles_under(mark.x, reach, tiles.across()) {
+                        let Some(index) = tiles.index(column, row) else { continue };
+                        let selected = cover_of(&selection, index);
+                        let part = part_under(mark, reach, (column, row), size);
+                        let some = !part.is_empty() && selected != &Cover::Nothing;
+                        if some && !(paper.locked && tiles.get(index).is_none()) {
+                            places.push((index, [column * TILE, row * TILE], part, selected));
+                        }
+                    }
+                }
+                Touch { mark: *mark, places }
+            })
+            .collect();
+        let changed = smudge.draw(paper, &touches, brush.opacity, |cover, mark, part, corner| {
+            let [x, y] = [mark.x - corner[0] as f32, mark.y - corner[1] as f32];
+            cover_tile(cover, &Mark { x, y, ..*mark }, part, &brush, corner);
+        });
+        for &index in &changed {
+            self.tiles.entry(index).or_insert_with(|| Under {
+                index,
+                before: tiles.get(index).cloned(),
+                now: None,
+                cover: [].into(),
+                solid: false,
+            });
+        }
+        let there = &*document;
+        let work: Vec<_> = changed
+            .into_par_iter()
+            .map(|index| {
+                let mut tile = Tile::empty();
+                let pixels = Tile::change(&mut tile);
+                smudge.pixels(index, self.tiles[&index].before.as_deref(), &mut pixels[..]);
+                let patch = around.patch(there, index, Some(tile.pixels()), false, true);
+                (index, tile, patch)
+            })
+            .collect();
+        let tiles = &mut document.layer_mut(self.layer).expect("it was there before").tiles;
+        let mut patches = Vec::with_capacity(work.len());
+        for (index, tile, patch) in work {
+            tiles.set(index, Some(tile));
+            patches.push((index, patch));
         }
         patches
     }
@@ -283,6 +361,20 @@ fn part_under(mark: &Mark, reach: f32, (column, row): (usize, usize), size: [usi
     Part { left, top, right, bottom }
 }
 
+/// The place of the mark is counted from the corner of the tile, which is given too.
+fn cover_tile(cover: &mut [f32], mark: &Mark, part: Part, brush: &Brush, corner: [usize; 2]) {
+    match brush.kind {
+        Kind::Ink => cover_with_ink(cover, mark, part),
+        Kind::Soft => cover_softly(cover, mark, part),
+        Kind::Textured => {
+            let tip = bristles(mark.radius * 2.0);
+            cover_with_bristles(cover, mark, part, tip, rough_paper(), corner);
+        }
+        Kind::Pencil => cover_with_pencil(cover, mark, part, fine_paper(), corner),
+        Kind::Own => cover_with_own(cover, mark, part, &brush.recipe, corner),
+    }
+}
+
 /// `None` if nothing changed. Otherwise whether all pixels are the same now.
 fn draw_tile(
     under: &mut Under,
@@ -301,18 +393,8 @@ fn draw_tile(
         let part = part_under(mark, brush.reach(mark), (column, row), size);
         if !part.is_empty() {
             let (x, y) = (mark.x - (column * TILE) as f32, mark.y - (row * TILE) as f32);
-            let (cover, mark) = (&mut under.cover, Mark { x, y, ..*mark });
             let corner = [column * TILE, row * TILE];
-            match brush.kind {
-                Kind::Ink => cover_with_ink(cover, &mark, part),
-                Kind::Soft => cover_softly(cover, &mark, part),
-                Kind::Textured => {
-                    let tip = bristles(mark.radius * 2.0);
-                    cover_with_bristles(cover, &mark, part, tip, rough_paper(), corner);
-                }
-                Kind::Pencil => cover_with_pencil(cover, &mark, part, fine_paper(), corner),
-                Kind::Own => cover_with_own(cover, &mark, part, &brush.recipe, corner),
-            }
+            cover_tile(&mut under.cover, &Mark { x, y, ..*mark }, part, brush, corner);
             changed = changed.with(part);
         }
     }

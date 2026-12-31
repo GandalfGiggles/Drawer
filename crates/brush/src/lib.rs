@@ -9,6 +9,7 @@ mod fill;
 mod ink;
 mod line;
 mod own;
+mod smudge;
 mod stroke;
 mod texture;
 

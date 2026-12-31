@@ -125,7 +125,7 @@ mod tests {
         let mut document = Document::new(300, 250).unwrap();
         draw(&mut document, Brush::ink(5.0, [0, 0, 0]), &RING);
         let before = document.clone();
-        let alike = Alike { tolerance: 0.1, all_layers: true };
+        let alike = Alike { tolerance: 0.1, all_layers: true, gap: 0 };
         let area = flood(&document, [130.0, 130.0], alike).unwrap();
         fill(&mut document, &area, &area.grown(2), [255, 200, 0], 1.0);
         assert_eq!(pixel_at(&document, 130, 130), [255, 200, 0, 255]);
